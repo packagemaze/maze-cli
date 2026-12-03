@@ -190,9 +190,9 @@ func refused(response *http.Response, content []byte, secrets ...string) error {
 	}
 	_ = json.Unmarshal(payload.Detail, &detail)
 	var sentence string
-	if json.Unmarshal(payload.Detail, &sentence) == nil {
-		// A string detail is PackageMaze's own sentence, such as why a Token is
-		// paused; the top-level code names the refusal.
+	if payload.Code == "credential_paused" && json.Unmarshal(payload.Detail, &sentence) == nil {
+		// A paused Token is the one refusal whose detail is PackageMaze's own
+		// sentence; every other answer is read as before.
 		if message := servertext.Line(sentence, secrets...); message != "" {
 			detail.Code, detail.Message = payload.Code, message
 		}

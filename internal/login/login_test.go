@@ -383,6 +383,8 @@ func TestLoginSaysWhyPackageMazeRefusedToVerifyTheToken(t *testing.T) {
 		{"401 no body", 401, ``, "", "PackageMaze answered HTTP 401"},
 		{"401 not JSON", 401, `<html>Unauthorized</html>`, "", "PackageMaze answered HTTP 401"},
 		{"401 detail object", 401, `{"code":"credential_paused","detail":{"code":"token_invalid","message":"The Token is not valid.","recovery":"Run maze auth login again."}}`, "token_invalid", "The Token is not valid. Run maze auth login again."},
+		{"401 string detail without a code", 401, `{"detail":"Not authenticated"}`, "", "PackageMaze answered HTTP 401"},
+		{"401 string detail with another code", 401, `{"code":"credential_revoked","detail":"This Token was revoked."}`, "", "PackageMaze answered HTTP 401"},
 		{"401 detail empty", 401, `{"code":"credential_paused","detail":""}`, "", "PackageMaze answered HTTP 401"},
 		{"401 detail blank", 401, `{"code":"credential_paused","detail":" \n "}`, "", "PackageMaze answered HTTP 401"},
 		{"401 detail missing", 401, `{"code":"credential_paused","error":"paused"}`, "", "PackageMaze answered HTTP 401"},
@@ -412,8 +414,8 @@ func TestRefusedReadsAStringDetail(t *testing.T) {
 		message string
 	}{
 		{"paused", pausedBody(pausedSentence), "credential_paused", pausedSentence},
-		{"string detail without a code", `{"detail":"Not authenticated"}`, "", "Not authenticated"},
-		{"string detail with another code", `{"code":"token_flow_denied","detail":"Denied."}`, "token_flow_denied", "Denied."},
+		{"string detail without a code", `{"detail":"Not authenticated"}`, "", ""},
+		{"string detail with another code", `{"code":"token_flow_denied","detail":"Denied."}`, "", ""},
 		{"names the secret", pausedBody("Secret " + flowSecret + " and pm_abc_def are paused."), "credential_paused", "Secret [redacted] and [redacted] are paused."},
 		{"too long", pausedBody(strings.Repeat("a", 2000)), "credential_paused", strings.Repeat("a", 399) + "\u2026"},
 		{"object detail keeps today's reading", `{"code":"ignored","detail":{"code":"token_flow_retry","message":"Again."}}`, "token_flow_retry", "Again."},
@@ -449,5 +451,14 @@ func TestVerifyRedactsTheTokenItSentFromARefusal(t *testing.T) {
 	err := Client{APIURL: server.URL, HTTPClient: server.Client()}.Verify(context.Background(), plain, "feed_npm")
 	if err == nil || err.Error() != "Token [redacted] is paused." {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoginDoesNotRetryAStringDetailBesideARetryCode(t *testing.T) {
+	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){answer(http.StatusConflict, `{"code":"token_flow_retry","detail":"Try again."}`), collected}}
+	_, _, _, err := run(t, fake, Config{Organization: "acme"})
+	var refused *RefusedError
+	if !errors.As(err, &refused) || refused.Code != "" || err.Error() != "PackageMaze answered HTTP 409" || fake.collects.Load() != 1 {
+		t.Fatalf("err = %v after %d collects", err, fake.collects.Load())
 	}
 }
