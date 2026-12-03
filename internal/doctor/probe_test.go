@@ -206,3 +206,20 @@ func TestHTTPProberReportsAPausedTokenInPackageMazesWords(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPProberRedactsTheTokenItSentFromAPausedSentence(t *testing.T) {
+	const token = "plain-token-value-1234"
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusForbidden)
+		_, _ = writer.Write([]byte(pausedBody("Token " + token + " is paused.")))
+	}))
+	defer server.Close()
+	domain, err := newPackageClientDomain(server.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := NewHTTPProber(server.Client(), true).Probe(context.Background(), ProbeRequest{Feed: domain.feed("acme", "npm"), Protocol: ProtocolNpm, Token: token})
+	if result.Outcome != ProbeTokenPaused || result.Reason != "Token [redacted] is paused." {
+		t.Fatalf("result = %#v", result)
+	}
+}
