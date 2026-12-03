@@ -18,8 +18,9 @@ const redacted = "[redacted]"
 var tokenSecretPattern = regexp.MustCompile(`\bpm_[A-Za-z0-9_-]+\b`)
 
 // Line returns value as one bounded line: every PackageMaze Token Secret shape
-// and each given secret is redacted first, then line breaks, control and
-// invisible formatting characters are escaped, then the result is cut to
+// and each given secret is redacted first, then line breaks (including the
+// Unicode line and paragraph separators), control and invisible formatting
+// characters are escaped, then the result is cut to
 // MaxRunes. It returns "" when nothing printable remains.
 func Line(value string, secrets ...string) string {
 	value = tokenSecretPattern.ReplaceAllString(value, redacted)
@@ -48,7 +49,7 @@ func escape(value string) string {
 			out.WriteString(`\r`)
 		case r == '\t':
 			out.WriteString(`\t`)
-		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+		case unicode.IsControl(r), unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
 			if r <= 0xFFFF {
 				fmt.Fprintf(&out, `\u%04x`, r)
 			} else {

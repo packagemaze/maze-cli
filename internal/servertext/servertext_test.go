@@ -21,6 +21,8 @@ func TestLine(t *testing.T) {
 		{"line breaks and tabs", "a\nb\rc\td", nil, `a\nb\rc\td`},
 		{"terminal escape", "a\x1b[31mb\x07", nil, `a\u001b[31mb\u0007`},
 		{"invisible formatting", "a\u202eb\u200bc", nil, `a\u202eb\u200bc`},
+		{"line separator", "a\u2028b", nil, `a\u2028b`},
+		{"paragraph separator", "a\u2029b", nil, `a\u2029b`},
 		{"supplementary formatting", "a\U000E0001b", nil, `a\U000e0001b`},
 		{"invalid UTF-8", "a\xffb", nil, `a\xffb`},
 		{"replacement character kept", "a\uFFFDb", nil, "a\uFFFDb"},
