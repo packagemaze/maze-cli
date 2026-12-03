@@ -21,6 +21,7 @@ type fakeServer struct {
 	collects       atomic.Int32
 	started        StartRequest
 	verified       string
+	verifyAnswer   func(http.ResponseWriter)
 }
 
 func (f *fakeServer) handler(t *testing.T) http.Handler {
@@ -44,6 +45,10 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("POST /v1/tokens/verify", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if f.verifyAnswer != nil {
+			f.verifyAnswer(w)
+			return
+		}
 		if body["token_secret"] != secret {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -344,5 +349,105 @@ func TestLoginStopsWhenCancelledWhileWaiting(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || fake.collects.Load() != 1 || strings.Contains(stderr, "retrying") {
 		t.Fatalf("collects=%d err=%v stderr=%q", fake.collects.Load(), err, stderr)
+	}
+}
+
+const pausedSentence = "This Token is paused until its owner signs in to acme with single sign-on. If that's you, sign in at https://app.example.com/acme, then try again."
+
+func pausedBody(detail string) string {
+	encoded, _ := json.Marshal(map[string]string{"code": "credential_paused", "detail": detail, "error": detail})
+	return string(encoded)
+}
+
+func answer(status int, body string) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+func TestLoginSaysWhyPackageMazeRefusedToVerifyTheToken(t *testing.T) {
+	const saved = "the Token was saved to profile acme but did not verify: "
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		code    string
+		message string
+	}{
+		{"401 paused", 401, pausedBody(pausedSentence), "credential_paused", pausedSentence},
+		{"403 paused", 403, pausedBody(pausedSentence), "credential_paused", pausedSentence},
+		{"401 paused names the Token", 401, pausedBody("Token " + secret + " is paused."), "credential_paused", "Token [redacted] is paused."},
+		{"401 paused with newline and escape", 401, pausedBody("Paused.\nmaze: Token verified\x1b[2J"), "credential_paused", `Paused.\nmaze: Token verified\u001b[2J`},
+		{"401 no body", 401, ``, "", "PackageMaze answered HTTP 401"},
+		{"401 not JSON", 401, `<html>Unauthorized</html>`, "", "PackageMaze answered HTTP 401"},
+		{"401 detail object", 401, `{"code":"credential_paused","detail":{"code":"token_invalid","message":"The Token is not valid.","recovery":"Run maze auth login again."}}`, "token_invalid", "The Token is not valid. Run maze auth login again."},
+		{"401 detail empty", 401, `{"code":"credential_paused","detail":""}`, "", "PackageMaze answered HTTP 401"},
+		{"401 detail blank", 401, `{"code":"credential_paused","detail":" \n "}`, "", "PackageMaze answered HTTP 401"},
+		{"401 detail missing", 401, `{"code":"credential_paused","error":"paused"}`, "", "PackageMaze answered HTTP 401"},
+		{"401 body beyond the read limit", 401, pausedBody(strings.Repeat("a", maxResponseBytes)), "", "PackageMaze answered HTTP 401"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){collected}, verifyAnswer: answer(tc.status, tc.body)}
+			_, _, _, err := run(t, fake, Config{Organization: "acme"})
+			var refused *RefusedError
+			if !errors.As(err, &refused) || refused.StatusCode != tc.status || refused.Code != tc.code || err.Error() != saved+tc.message {
+				t.Fatalf("err = %q (%#v)", err, refused)
+			}
+			if strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\x1b\r\n") {
+				t.Fatalf("unsafe error: %q", err)
+			}
+		})
+	}
+}
+
+func TestRefusedReadsAStringDetail(t *testing.T) {
+	const flowSecret = "collect-secret-value"
+	cases := []struct {
+		name    string
+		body    string
+		code    string
+		message string
+	}{
+		{"paused", pausedBody(pausedSentence), "credential_paused", pausedSentence},
+		{"string detail without a code", `{"detail":"Not authenticated"}`, "", "Not authenticated"},
+		{"string detail with another code", `{"code":"token_flow_denied","detail":"Denied."}`, "token_flow_denied", "Denied."},
+		{"names the secret", pausedBody("Secret " + flowSecret + " and pm_abc_def are paused."), "credential_paused", "Secret [redacted] and [redacted] are paused."},
+		{"too long", pausedBody(strings.Repeat("a", 2000)), "credential_paused", strings.Repeat("a", 399) + "\u2026"},
+		{"object detail keeps today's reading", `{"code":"ignored","detail":{"code":"token_flow_retry","message":"Again."}}`, "token_flow_retry", "Again."},
+		{"detail a number", `{"code":"credential_paused","detail":5}`, "", ""},
+		{"top-level code alone", `{"code":"credential_paused"}`, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := refused(&http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}}, []byte(tc.body), flowSecret)
+			var got *RefusedError
+			if !errors.As(err, &got) || got.Code != tc.code || got.Message != tc.message || got.Recovery != "" {
+				t.Fatalf("refused = %#v", got)
+			}
+		})
+	}
+}
+
+func TestLoginDoesNotRetryAPausedRefusal(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){answer(status, pausedBody(pausedSentence)), collected}}
+		_, _, _, err := run(t, fake, Config{Organization: "acme"})
+		if err == nil || err.Error() != pausedSentence || fake.collects.Load() != 1 {
+			t.Fatalf("HTTP %d: err = %v after %d collects", status, err, fake.collects.Load())
+		}
+	}
+}
+
+func TestVerifyRedactsTheTokenItSentFromARefusal(t *testing.T) {
+	const plain = "plain-token-value-1234"
+	reply := answer(http.StatusUnauthorized, pausedBody("Token "+plain+" is paused."))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reply(w) }))
+	defer server.Close()
+	err := Client{APIURL: server.URL, HTTPClient: server.Client()}.Verify(context.Background(), plain, "feed_npm")
+	if err == nil || err.Error() != "Token [redacted] is paused." {
+		t.Fatalf("err = %v", err)
 	}
 }
