@@ -475,9 +475,13 @@ exactly as that Feed's package client would: `GET <Feed Base URL>-/whoami` with
 the Token as a Bearer credential for npm Feeds, `GET <Feed Base URL>simple/`
 with `__token__` Basic credentials for PyPI Feeds. The answer proves the Token
 is accepted for reads (`read_token_ready`), rejected
-(`read_token_rejected`), or that no Feed answers at that address
-(`feed_not_found`). PackageMaze deliberately does not tell package clients why
-a Token was rejected, and the report says so. `--offline` skips the request
+(`read_token_rejected`), paused (`read_token_paused`), or that no Feed answers
+at that address (`feed_not_found`). PackageMaze deliberately does not tell
+package clients why a Token was rejected, and the report says so. The one
+exception is a paused Token: while an Organization requires single sign-on, a
+member's own Token is paused until that member signs in through the
+Organization's identity provider once, and the report gives PackageMaze's own
+sentence saying so, on one line, with any Token value redacted. `--offline` skips the request
 and reads no saved profile unless `--profile` names one.
 
 Security notes specific to `maze doctor`:

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
 	"github.com/packagemaze/maze-cli/internal/version"
 )
@@ -21,6 +22,7 @@ type ProbeOutcome string
 const (
 	ProbeAccepted      ProbeOutcome = "accepted"
 	ProbeTokenRejected ProbeOutcome = "token_rejected"
+	ProbeTokenPaused   ProbeOutcome = "token_paused"
 	ProbeFeedNotFound  ProbeOutcome = "feed_not_found"
 	ProbeThrottled     ProbeOutcome = "throttled"
 	ProbeUnavailable   ProbeOutcome = "unavailable"
@@ -38,7 +40,10 @@ type ProbeResult struct {
 	Outcome    ProbeOutcome
 	StatusCode int
 	Username   string
-	Err        error
+	// Reason is PackageMaze's own sentence for a paused Token, redacted and
+	// made safe to print on one line; empty for every other outcome.
+	Reason string
+	Err    error
 }
 
 // Prober makes the one read-only request a package client would make with the
@@ -115,6 +120,10 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 		}
 	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
 		result.Outcome = ProbeTokenRejected
+		if reason := pausedReason(body, request.Token); reason != "" {
+			result.Outcome = ProbeTokenPaused
+			result.Reason = reason
+		}
 	case response.StatusCode == http.StatusNotFound:
 		result.Outcome = ProbeFeedNotFound
 	case response.StatusCode == http.StatusTooManyRequests:
@@ -128,9 +137,29 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 	return result
 }
 
+// pausedReason is PackageMaze's sentence when a refusal says the Token is
+// paused: a JSON body whose code is credential_paused and whose detail is a
+// non-empty string. Any other body, including one cut short by the read limit,
+// yields "".
+func pausedReason(body io.Reader, token string) string {
+	var payload struct {
+		Code   string          `json:"code"`
+		Detail json.RawMessage `json:"detail"`
+	}
+	if json.NewDecoder(body).Decode(&payload) != nil || payload.Code != "credential_paused" {
+		return ""
+	}
+	var detail string
+	if json.Unmarshal(payload.Detail, &detail) != nil {
+		return ""
+	}
+	return servertext.Line(detail, token)
+}
+
 // probeCheck turns one probe into the check a person or agent acts on. A
 // rejected Token is reported as exactly that: PackageMaze deliberately does not
 // tell package clients whether a Token is revoked, expired, or for another Feed.
+// A paused Token is the one refusal PackageMaze explains, in its own words.
 func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source tokensource.Source) Check {
 	target := probeURL(feed, protocol)
 	switch result.Outcome {
@@ -151,6 +180,13 @@ func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source
 			StatusFail,
 			fmt.Sprintf("PackageMaze rejected %s for Feed %s (HTTP %d from %s). PackageMaze does not say why: the Token may be revoked, expired, created for another Feed, or without Read access.", source.Label(), feed.Slug(), result.StatusCode, target),
 			rejectedFix(source, feed),
+		).forFeed(feed)
+	case ProbeTokenPaused:
+		return check(
+			"read_token_paused",
+			StatusFail,
+			fmt.Sprintf("PackageMaze paused %s, so it cannot read Feed %s (HTTP %d from %s).", source.Label(), feed.Slug(), result.StatusCode, target),
+			result.Reason,
 		).forFeed(feed)
 	case ProbeFeedNotFound:
 		return check(

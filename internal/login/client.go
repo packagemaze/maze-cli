@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/packagemaze/maze-cli/internal/httpretry"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/version"
 )
 
@@ -102,7 +103,7 @@ func (c Client) Start(ctx context.Context, request StartRequest) (Started, error
 // Collect answers the Token once approved, or (nil, nil) while the person has not decided.
 func (c Client) Collect(ctx context.Context, started Started) (*Collected, error) {
 	var collected Collected
-	status, err := c.post(ctx, "/auth/token-flows/"+started.FlowID+"/collect", map[string]string{"collect_secret": started.CollectSecret}, &collected)
+	status, err := c.post(ctx, "/auth/token-flows/"+started.FlowID+"/collect", map[string]string{"collect_secret": started.CollectSecret}, &collected, started.CollectSecret)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +121,7 @@ func (c Client) Verify(ctx context.Context, tokenSecret string, feedID string) e
 	var result struct {
 		Verified bool `json:"verified"`
 	}
-	if _, err := c.post(ctx, "/tokens/verify", map[string]string{"feed_id": feedID, "required_scope": "read", "token_secret": tokenSecret}, &result); err != nil {
+	if _, err := c.post(ctx, "/tokens/verify", map[string]string{"feed_id": feedID, "required_scope": "read", "token_secret": tokenSecret}, &result, tokenSecret); err != nil {
 		return err
 	}
 	if !result.Verified {
@@ -129,7 +130,9 @@ func (c Client) Verify(ctx context.Context, tokenSecret string, feedID string) e
 	return nil
 }
 
-func (c Client) post(ctx context.Context, child string, body any, out any) (int, error) {
+// post sends body and decodes a 2xx answer into out. secrets are values in body
+// that must never appear in a refusal's text.
+func (c Client) post(ctx context.Context, child string, body any, out any, secrets ...string) (int, error) {
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
@@ -152,7 +155,7 @@ func (c Client) post(ctx context.Context, child string, body any, out any) (int,
 	defer response.Body.Close()
 	content, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
 	if response.StatusCode >= 300 {
-		return 0, refused(response, content)
+		return 0, refused(response, content, secrets...)
 	}
 	if readErr != nil {
 		return 0, fmt.Errorf("%w: read HTTP %d answer: %w", errUnanswered, response.StatusCode, readErr)
@@ -174,15 +177,26 @@ func requestFailed(ctx context.Context, err error) error {
 	return fmt.Errorf("%w: %w", errUnanswered, err)
 }
 
-func refused(response *http.Response, content []byte) error {
+func refused(response *http.Response, content []byte, secrets ...string) error {
 	var payload struct {
-		Detail struct {
-			Code     string `json:"code"`
-			Message  string `json:"message"`
-			Recovery string `json:"recovery"`
-		} `json:"detail"`
+		Code   string          `json:"code"`
+		Detail json.RawMessage `json:"detail"`
 	}
 	_ = json.Unmarshal(content, &payload)
+	var detail struct {
+		Code     string `json:"code"`
+		Message  string `json:"message"`
+		Recovery string `json:"recovery"`
+	}
+	_ = json.Unmarshal(payload.Detail, &detail)
+	var sentence string
+	if payload.Code == "credential_paused" && json.Unmarshal(payload.Detail, &sentence) == nil {
+		// A paused Token is the one refusal whose detail is PackageMaze's own
+		// sentence; every other answer is read as before.
+		if message := servertext.Line(sentence, secrets...); message != "" {
+			detail.Code, detail.Message = payload.Code, message
+		}
+	}
 	retryAfter, _ := httpretry.RetryAfter(response.Header.Get("Retry-After"), time.Now())
-	return &RefusedError{StatusCode: response.StatusCode, Code: payload.Detail.Code, Message: payload.Detail.Message, Recovery: payload.Detail.Recovery, RetryAfter: max(retryAfter, 0)}
+	return &RefusedError{StatusCode: response.StatusCode, Code: detail.Code, Message: detail.Message, Recovery: detail.Recovery, RetryAfter: max(retryAfter, 0)}
 }

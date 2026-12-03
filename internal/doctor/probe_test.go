@@ -1,14 +1,19 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/packagemaze/maze-cli/internal/tokensource"
 )
 
 func TestHTTPProberSpeaksLikeEachPackageClient(t *testing.T) {
@@ -119,4 +124,102 @@ type failingTransport struct{}
 
 func (failingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	return nil, errors.New("dial failed for " + request.Header.Get("Authorization"))
+}
+
+const pausedSentence = "This Token is paused until its owner signs in to acme with single sign-on. If that's you, sign in at https://app.example.com/acme, then try again."
+
+func pausedBody(detail string) string {
+	encoded, _ := json.Marshal(map[string]string{"code": "credential_paused", "detail": detail, "error": detail})
+	return string(encoded)
+}
+
+func TestHTTPProberReportsAPausedTokenInPackageMazesWords(t *testing.T) {
+	const token = "pm_paused_secret"
+	rejectedMessage := "PackageMaze rejected MAZE_TOKEN for Feed acme/npm (HTTP %d from %s). PackageMaze does not say why: the Token may be revoked, expired, created for another Feed, or without Read access."
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		outcome ProbeOutcome
+		reason  string
+	}{
+		{"403 paused", 403, pausedBody(pausedSentence), ProbeTokenPaused, pausedSentence},
+		{"401 paused", 401, pausedBody(pausedSentence), ProbeTokenPaused, pausedSentence},
+		{"403 other JSON", 403, `{"code":"credential_revoked","detail":"This Token was revoked."}`, ProbeTokenRejected, ""},
+		{"403 detail only", 403, `{"detail":"PackageMaze Token was rejected."}`, ProbeTokenRejected, ""},
+		{"403 not JSON", 403, `<html>Forbidden</html>`, ProbeTokenRejected, ""},
+		{"403 no body", 403, ``, ProbeTokenRejected, ""},
+		{"403 detail object", 403, `{"code":"credential_paused","detail":{"message":"paused"}}`, ProbeTokenRejected, ""},
+		{"403 detail empty", 403, `{"code":"credential_paused","detail":""}`, ProbeTokenRejected, ""},
+		{"403 detail blank", 403, `{"code":"credential_paused","detail":"  \n "}`, ProbeTokenRejected, ""},
+		{"403 detail null", 403, `{"code":"credential_paused","detail":null}`, ProbeTokenRejected, ""},
+		{"403 detail missing", 403, `{"code":"credential_paused","error":"paused"}`, ProbeTokenRejected, ""},
+		{"403 code not a string", 403, `{"code":7,"detail":"paused"}`, ProbeTokenRejected, ""},
+		{"404 paused body", 404, pausedBody(pausedSentence), ProbeFeedNotFound, ""},
+		{"403 paused names the Token", 403, pausedBody("Token " + token + " and pm_other_secret are paused."), ProbeTokenPaused, "Token [redacted] and [redacted] are paused."},
+		{"403 paused with newline and escape", 403, pausedBody("Paused.\nmaze doctor: pass\x1b[2J\u202eevil\r"), ProbeTokenPaused, `Paused.\nmaze doctor: pass\u001b[2J\u202eevil`},
+		{"403 paused sentence too long", 403, pausedBody(strings.Repeat("a", 2000)), ProbeTokenPaused, strings.Repeat("a", 399) + "…"},
+		{"403 paused body beyond the read limit", 403, pausedBody(strings.Repeat("a", 70*1024)), ProbeTokenRejected, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header().Set("Cache-Control", "no-store")
+				writer.Header().Set("Content-Type", "application/json")
+				writer.WriteHeader(tc.status)
+				_, _ = writer.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			domain, err := newPackageClientDomain(server.URL, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			feed := domain.feed("acme", "npm")
+			result := NewHTTPProber(server.Client(), true).Probe(context.Background(), ProbeRequest{Feed: feed, Protocol: ProtocolNpm, Token: token})
+			if result.Outcome != tc.outcome || result.Reason != tc.reason || result.StatusCode != tc.status {
+				t.Fatalf("result = %#v, want outcome %s reason %q", result, tc.outcome, tc.reason)
+			}
+			source := tokensource.Source{Origin: tokensource.Origin{Kind: tokensource.KindEnv, Name: "MAZE_TOKEN"}, Token: token}
+			got := probeCheck(result, feed, ProtocolNpm, source)
+			target := probeURL(feed, ProtocolNpm)
+			switch tc.outcome {
+			case ProbeTokenPaused:
+				want := fmt.Sprintf("PackageMaze paused MAZE_TOKEN, so it cannot read Feed acme/npm (HTTP %d from %s).", tc.status, target)
+				if got.Code != "read_token_paused" || got.Status != StatusFail || got.Summary != want || got.Remediation != tc.reason {
+					t.Fatalf("check = %#v", got)
+				}
+			case ProbeTokenRejected:
+				if got.Code != "read_token_rejected" || got.Summary != fmt.Sprintf(rejectedMessage, tc.status, target) || got.Remediation != rejectedFix(source, feed) {
+					t.Fatalf("check = %#v", got)
+				}
+			}
+			var rendered bytes.Buffer
+			report := Report{Checks: []Check{got}}
+			for _, format := range []Format{FormatMarkdown, FormatJSON} {
+				if err := Write(report, format, &rendered, token); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.Contains(rendered.String(), token) || strings.Contains(rendered.String(), "pm_other_secret") || strings.ContainsAny(rendered.String(), "\x1b\r\u202e") {
+				t.Fatalf("unsafe report:\n%s", rendered.String())
+			}
+		})
+	}
+}
+
+func TestHTTPProberRedactsTheTokenItSentFromAPausedSentence(t *testing.T) {
+	const token = "plain-token-value-1234"
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusForbidden)
+		_, _ = writer.Write([]byte(pausedBody("Token " + token + " is paused.")))
+	}))
+	defer server.Close()
+	domain, err := newPackageClientDomain(server.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := NewHTTPProber(server.Client(), true).Probe(context.Background(), ProbeRequest{Feed: domain.feed("acme", "npm"), Protocol: ProtocolNpm, Token: token})
+	if result.Outcome != ProbeTokenPaused || result.Reason != "Token [redacted] is paused." {
+		t.Fatalf("result = %#v", result)
+	}
 }
