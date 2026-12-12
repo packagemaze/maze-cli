@@ -70,7 +70,8 @@ type Dependencies struct {
 	Exchanger     TokenExchanger
 	LookPath      ci.LookPath
 	CommandRunner ci.CommandRunner
-	// Now and Sleep pace exchange retries; nil uses the real clock.
+	// Now and Sleep pace exchange retries and CircleCI publish mints; nil uses
+	// the real clock.
 	Now   func() time.Time
 	Sleep func(context.Context, time.Duration) error
 	// Stderr gets one line per exchange retry; nil discards them.
@@ -483,10 +484,30 @@ func acquireIdentityToken(ctx context.Context, config ResolvedConfig, deps Depen
 		return token, named, nil
 	}
 	if config.ProviderValue == ci.ProviderCircleCI {
-		token, err := ci.RequestCircleCIToken(ctx, config.Audience, deps.LookPath, deps.CommandRunner)
+		token, err := requestCircleCIToken(ctx, config, deps)
 		return token, string(ci.ProviderCircleCI), err
 	}
 	return "", "", missingIdentityTokenError(config)
+}
+
+// circleCIPublishSpacing separates a publish's CircleCI mint from every
+// earlier mint in the job. A CircleCI token carries no jti, so two mints for
+// one audience in the same second are the same token, and PackageMaze
+// publishes only with a token no earlier exchange used. A second after any
+// earlier mint returned, CircleCI issues the token with a later iat.
+const circleCIPublishSpacing = time.Second
+
+func requestCircleCIToken(ctx context.Context, config ResolvedConfig, deps Dependencies) (string, error) {
+	if config.Purpose == "publish" {
+		sleep := deps.Sleep
+		if sleep == nil {
+			sleep = sleepContext
+		}
+		if err := sleep(ctx, circleCIPublishSpacing); err != nil {
+			return "", err
+		}
+	}
+	return ci.RequestCircleCIToken(ctx, config.Audience, deps.LookPath, deps.CommandRunner)
 }
 
 func requestGitHubToken(ctx context.Context, config ResolvedConfig, deps Dependencies, env ci.LookupEnv) (string, error) {

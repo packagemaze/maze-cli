@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // gitHubActionsEnv is a job that can request its own identity token.
@@ -87,6 +89,74 @@ func TestExchangeNamesAProviderOnlyWhenMazeFetchedTheTokenOrTheCallerNamedOne(t 
 				t.Fatalf("GitHub token requests = %d, want %d", gitHubRequests, test.wantGitHub)
 			}
 		})
+	}
+}
+
+func TestExchangeWaitsASecondBeforeMintingACircleCITokenToPublish(t *testing.T) {
+	tests := []struct {
+		name      string
+		purpose   string
+		env       map[string]string
+		wantMints int
+		wantWaits []time.Duration
+	}{
+		{name: "publish minted with the CircleCI CLI", purpose: "publish", env: map[string]string{"CIRCLECI": "true"}, wantMints: 1, wantWaits: []time.Duration{time.Second}},
+		{name: "install minted with the CircleCI CLI", purpose: "install", env: map[string]string{"CIRCLECI": "true"}, wantMints: 1},
+		{name: "publish supplied in MAZE_OIDC_TOKEN", purpose: "publish", env: map[string]string{"CIRCLECI": "true", "MAZE_OIDC_TOKEN": "supplied"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			clock := newTestClock()
+			var events []string
+			exchanger := &recordingExchanger{t: t}
+			_, _, err := Exchange(context.Background(), Config{Feeds: []string{"your-org/npm"}, Purpose: test.purpose}, Dependencies{
+				Env:      mapLookup(test.env),
+				LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+				CommandRunner: func(context.Context, string, ...string) ([]byte, error) {
+					events = append(events, "mint")
+					return []byte("minted"), nil
+				},
+				Exchanger: exchanger,
+				Now:       func() time.Time { return clock.now },
+				Sleep: func(ctx context.Context, wait time.Duration) error {
+					events = append(events, "wait")
+					return clock.sleep(ctx, wait)
+				},
+			})
+			if err != nil {
+				t.Fatalf("Exchange: %v", err)
+			}
+			if test.wantMints > 0 && exchanger.request.OIDCToken != "minted" {
+				t.Fatalf("oidc_token = %q, want the minted token", exchanger.request.OIDCToken)
+			}
+			if mints := strings.Count(strings.Join(events, " "), "mint"); mints != test.wantMints {
+				t.Fatalf("CircleCI mints = %d, want %d", mints, test.wantMints)
+			}
+			if !reflect.DeepEqual(clock.waits, test.wantWaits) {
+				t.Fatalf("waits = %v, want %v", clock.waits, test.wantWaits)
+			}
+			if len(test.wantWaits) > 0 && !reflect.DeepEqual(events, []string{"wait", "mint"}) {
+				t.Fatalf("events = %v, want the wait before the mint", events)
+			}
+		})
+	}
+}
+
+func TestExchangeStopsWithoutMintingWhenCancelledBeforeACircleCIPublishMint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	exchanger := &recordingExchanger{t: t}
+	_, _, err := Exchange(ctx, Config{Feeds: []string{"your-org/npm"}, Purpose: "publish"}, Dependencies{
+		Env:      mapLookup(map[string]string{"CIRCLECI": "true"}),
+		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		CommandRunner: func(context.Context, string, ...string) ([]byte, error) {
+			t.Fatal("minted after the job was cancelled")
+			return nil, nil
+		},
+		Exchanger: exchanger,
+	})
+	if !errors.Is(err, context.Canceled) || exchanger.called {
+		t.Fatalf("err = %v, exchanged = %v", err, exchanger.called)
 	}
 }
 
