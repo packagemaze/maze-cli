@@ -560,6 +560,11 @@ When `maze` runs `circleci run oidc get` itself, the request names the
 `circleci` provider; a token supplied through `MAZE_OIDC_TOKEN` names none and
 its issuer selects the verifier.
 
+PackageMaze publishes only with an identity token no earlier exchange used. A
+CircleCI token carries no unique ID, so two requested in the same second are the
+same token. Before requesting one to publish, `maze` waits one second; a token
+you supply in `MAZE_OIDC_TOKEN` must be requested fresh for each publish.
+
 The command also sends a fixed, non-secret allowlist of CircleCI's built-in job
 environment for Build reporting: job number and URL, job name, parallel node
 position, pull request and repository URLs, and commit SHA. PackageMaze validates
