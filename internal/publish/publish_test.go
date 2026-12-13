@@ -1209,3 +1209,306 @@ func mapLookup(values map[string]string) func(string) (string, bool) {
 		return value, ok
 	}
 }
+
+func TestHTTPClientRedactsAndSanitizesErrorResponses(t *testing.T) {
+	const rawToken = "plain-publish-secret-token"
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"raw body", "echo " + rawToken + " and pm_live_secret\x1b[31m\nforged"},
+		{"string detail", `{"detail":"echo ` + rawToken + ` and pm_live_secret\u001b[31m\nforged"}`},
+		{"object detail", `{"detail":{"message":"echo ` + rawToken + ` and pm_live_secret\u001b[31m\nforged"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, true, server.Client())
+			_, err := client.CreateSession(context.Background(), "your-org/npm", rawToken, CreatePublishSessionRequest{})
+			if err == nil {
+				t.Fatal("expected HTTP error")
+			}
+			if strings.Contains(err.Error(), rawToken) || strings.Contains(err.Error(), "pm_live_secret") {
+				t.Fatalf("token leaked in error: %q", err.Error())
+			}
+			if strings.ContainsAny(err.Error(), "\x1b\r\n") {
+				t.Fatalf("control characters leaked in error: %q", err.Error())
+			}
+		})
+	}
+}
+
+type publishRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f publishRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type retryableNetError struct {
+	msg string
+}
+
+func (e retryableNetError) Error() string   { return e.msg }
+func (e retryableNetError) Timeout() bool   { return true }
+func (e retryableNetError) Temporary() bool { return true }
+
+func TestHTTPClientRedactsAndSanitizesTransportErrors(t *testing.T) {
+	const rawToken = "plain-transport-publish-token"
+	attempts := 0
+	client := NewClient("https://pkg.packagemaze.com", false, &http.Client{
+		Transport: publishRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return nil, retryableNetError{msg: "proxy error echoing " + rawToken + " and pm_secret_123\x1b[31m\nforged"}
+		}),
+	})
+	_, err := client.CreateSession(context.Background(), "your-org/npm", rawToken, CreatePublishSessionRequest{})
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want retryable net.Error to retry once", attempts)
+	}
+	if strings.Contains(err.Error(), rawToken) || strings.Contains(err.Error(), "pm_secret_123") {
+		t.Fatalf("token leaked in transport error: %q", err.Error())
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\r\n") {
+		t.Fatalf("control characters leaked in transport error: %q", err.Error())
+	}
+}
+
+func TestHTTPClientDoesNotFollowRedirects(t *testing.T) {
+	redirectHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+
+	client := NewClient(api.URL, true, api.Client())
+	_, err := client.CreateSession(context.Background(), "your-org/npm", "pm_publish_token", CreatePublishSessionRequest{})
+	if err == nil {
+		t.Fatal("expected redirect refusal error")
+	}
+	if redirectHits != 0 {
+		t.Fatalf("publish client followed redirect %d times", redirectHits)
+	}
+}
+
+func TestRunRejectsPlanURLTraversalAndSessionMismatch(t *testing.T) {
+	path := writeTempArtifact(t, "large-package-1.0.0.tgz", "artifact bytes")
+	cases := []struct {
+		name   string
+		mutate func(*CreatePublishSessionResponse)
+	}{
+		{
+			name: "status URL dot-segment traversal",
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.Plan.Wait.URL = "https://pkg.packagemaze.com/your-org/npm/-/packagemaze/v1/publish-sessions/../../other/pubsession_123"
+			},
+		},
+		{
+			name: "status URL percent-encoded traversal",
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.Plan.Wait.URL = "https://pkg.packagemaze.com/your-org/npm/-/packagemaze/v1/publish-sessions/%2e%2e%2fother"
+			},
+		},
+		{
+			name: "status URL mismatched session ID",
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.Plan.Wait.URL = "https://pkg.packagemaze.com/your-org/npm/-/packagemaze/v1/publish-sessions/other_session"
+			},
+		},
+		{
+			name: "completion URL dot-segment traversal",
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.Plan.Artifacts[0].Completion.URL = "https://pkg.packagemaze.com/your-org/npm/-/packagemaze/v1/publish-sessions/../../pubsession_123/artifacts/attempt_123/complete"
+			},
+		},
+		{
+			name: "completion URL percent-encoded slash",
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.Plan.Artifacts[0].Completion.URL = "https://pkg.packagemaze.com/your-org/npm/-/packagemaze/v1/publish-sessions/x%2f../pubsession_123/artifacts/attempt_123/complete"
+			},
+		},
+		{
+			name: "empty session ID",
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.PublishSession.ID = ""
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeClient{
+				createResponse: createResponseForFacts(t, "pubsession_123", []ArtifactFact{factForPath(t, path)}),
+			}
+			tc.mutate(&client.createResponse)
+			uploader := &fakeUploader{}
+			_, _, err := Run(
+				context.Background(),
+				Config{Feed: "your-org/npm", TokenEnv: DefaultTokenEnv, Wait: true},
+				[]string{path},
+				Dependencies{
+					Client:   client,
+					Env:      mapLookup(map[string]string{DefaultTokenEnv: "pm_publish_token"}),
+					Uploader: uploader,
+				},
+				nil,
+			)
+			if err == nil {
+				t.Fatalf("expected plan rejection for %s", tc.name)
+			}
+			if uploader.path != "" {
+				t.Fatalf("uploader ran for rejected plan %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateS3UploadPlanRejectsInt64Overflow(t *testing.T) {
+	path := writeTempArtifact(t, "large-package-1.0.0.tgz", "artifact bytes")
+	resp := createResponseForFacts(t, "pubsession_123", []ArtifactFact{factForPath(t, path)})
+	artifact := resp.Plan.Artifacts[0]
+	artifact.Artifact.SizeBytes = 1<<63 - 1
+	err := validateS3UploadPlan(artifact)
+	if err == nil || !strings.Contains(err.Error(), "too many transfer parts") {
+		t.Fatalf("expected overflow-safe part count rejection, got %v", err)
+	}
+}
+
+func TestRunRejectsPlanWithMismatchedOrReorderedArtifacts(t *testing.T) {
+	first := writeTempArtifact(t, "first-1.0.0.tgz", "first bytes")
+	second := writeTempArtifact(t, "second-1.0.0.tgz", "second bytes")
+	firstFact := factForPath(t, first)
+	secondFact := factForPath(t, second)
+
+	cases := []struct {
+		name   string
+		paths  []string
+		facts  []ArtifactFact
+		mutate func(*CreatePublishSessionResponse)
+	}{
+		{
+			name:  "mismatched sha256",
+			paths: []string{first},
+			facts: []ArtifactFact{firstFact},
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.Plan.Artifacts[0].Artifact.SHA256 = strings.Repeat("0", 64)
+			},
+		},
+		{
+			name:  "mismatched size",
+			paths: []string{first},
+			facts: []ArtifactFact{firstFact},
+			mutate: func(r *CreatePublishSessionResponse) {
+				r.Plan.Artifacts[0].Artifact.SizeBytes = firstFact.SizeBytes + 1
+			},
+		},
+		{
+			name:   "reordered artifacts",
+			paths:  []string{first, second},
+			facts:  []ArtifactFact{secondFact, firstFact},
+			mutate: func(*CreatePublishSessionResponse) {},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeClient{
+				createResponse: createResponseForFacts(t, "pubsession_123", tc.facts),
+			}
+			tc.mutate(&client.createResponse)
+			uploader := &fakeUploader{}
+			_, _, err := Run(
+				context.Background(),
+				Config{Feed: "your-org/npm", TokenEnv: DefaultTokenEnv, Wait: true},
+				tc.paths,
+				Dependencies{
+					Client:   client,
+					Env:      mapLookup(map[string]string{DefaultTokenEnv: "pm_publish_token"}),
+					Uploader: uploader,
+				},
+				nil,
+			)
+			if err == nil || !strings.Contains(err.Error(), "does not match local file") {
+				t.Fatalf("expected artifact mismatch error, got %v", err)
+			}
+			if uploader.path != "" {
+				t.Fatalf("uploader ran for mismatched plan %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestWaitForStatusCapsIntervalAndTimeout(t *testing.T) {
+	client := &fakeClient{
+		statusResponses: []PublishSessionStatusResponse{
+			statusResponse("pubsession_123", "processing", nil),
+			statusResponse("pubsession_123", "ready", nil),
+		},
+	}
+	var sleeps []time.Duration
+	_, err := waitForStatus(
+		context.Background(),
+		client,
+		"pm_publish_token",
+		WaitInstruction{
+			URL:             "https://pkg.packagemaze.com/your-org/npm/-/packagemaze/v1/publish-sessions/pubsession_123",
+			IntervalSeconds: 999_999_999,
+			TimeoutSeconds:  999_999_999,
+		},
+		func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("waitForStatus returned error: %v", err)
+	}
+	if len(sleeps) != 1 || sleeps[0] != maxWaitInterval {
+		t.Fatalf("sleeps = %v, want [%v]", sleeps, maxWaitInterval)
+	}
+	if got := boundedSeconds(999_999_999, maxWaitTimeout, maxWaitTimeout); got != maxWaitTimeout {
+		t.Fatalf("boundedSeconds = %v, want %v", got, maxWaitTimeout)
+	}
+}
+
+func TestWriteTextAndStatusErrorSanitizeServerFields(t *testing.T) {
+	var text bytes.Buffer
+	err := Write(Result{
+		PublishSessionID: "pub_1\x1b[31m\nfake",
+		State:            "ready\r\n",
+		Artifacts: []ArtifactResult{{
+			Filename:       "pkg\x1b[31m\n.tgz",
+			PackageName:    "pkg\u202e",
+			PackageVersion: "1.0.0\n",
+			State:          "ready\x1b[0m",
+		}},
+	}, FormatText, &text)
+	if err != nil {
+		t.Fatalf("Write returned error: %v", err)
+	}
+	if strings.ContainsAny(text.String(), "\x1b\r\u202e") || strings.Count(text.String(), "\n") != 2 {
+		t.Fatalf("unsanitized text output: %q", text.String())
+	}
+
+	status := PublishSessionStatusResponse{
+		Artifacts: []ArtifactStatus{{
+			Artifact: ArtifactFact{Filename: "pkg\x1b[31m.tgz"},
+			Error:    &Diagnostic{Message: "bad pm_secret_999\x1b[31m\nline2"},
+		}},
+	}
+	statusErr := publishStatusError(status)
+	if strings.Contains(statusErr.Error(), "pm_secret_999") || strings.ContainsAny(statusErr.Error(), "\x1b\r\n") {
+		t.Fatalf("unsanitized status error: %q", statusErr.Error())
+	}
+}

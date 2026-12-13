@@ -31,7 +31,7 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 			t.Fatal(err)
 		}
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"flow_id":"tfl_1","collect_secret":"collect_1","approval_url":"https://www.packagemaze.test/settings/tokens/approve/tfl_1","expires_at":"2026-11-20T10:10:00Z","interval_seconds":2}`))
+		_, _ = w.Write([]byte(`{"flow_id":"tfl_1","collect_secret":"collect_1","approval_url":"https://www.packagemaze.com/settings/tokens/approve/tfl_1","expires_at":"2026-11-20T10:10:00Z","interval_seconds":2}`))
 	})
 	mux.HandleFunc("POST /v1/auth/token-flows/tfl_1/collect", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
@@ -460,5 +460,188 @@ func TestLoginDoesNotRetryAStringDetailBesideARetryCode(t *testing.T) {
 	var refused *RefusedError
 	if !errors.As(err, &refused) || refused.Code != "" || err.Error() != "PackageMaze answered HTTP 409" || fake.collects.Load() != 1 {
 		t.Fatalf("err = %v after %d collects", err, fake.collects.Load())
+	}
+}
+
+func TestRefusedSanitizesAndRedactsStructuredDetailFields(t *testing.T) {
+	const flowSecret = "collect-secret-xyz"
+	body := `{"detail":{"code":"token_invalid\n","message":"Failed for ` + flowSecret + ` and pm_live_secret\u001b[31m\nfake","recovery":"Run\r\nagain ` + flowSecret + `"}}`
+	err := refused(&http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}}, []byte(body), flowSecret)
+	var got *RefusedError
+	if !errors.As(err, &got) {
+		t.Fatalf("expected RefusedError, got %T: %v", err, err)
+	}
+	if strings.Contains(err.Error(), flowSecret) || strings.Contains(err.Error(), "pm_live_secret") {
+		t.Fatalf("secret leaked in refused error: %q", err.Error())
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\r\n") || strings.ContainsAny(got.Code, "\x1b\r\n") {
+		t.Fatalf("unsanitized control characters in refused error: %#v", got)
+	}
+	if !strings.Contains(got.Message, "[redacted]") || !strings.Contains(got.Recovery, "[redacted]") {
+		t.Fatalf("expected redaction in message and recovery: %#v", got)
+	}
+}
+
+func TestLoginRejectsUntrustedApprovalURL(t *testing.T) {
+	cases := []struct {
+		name        string
+		approvalURL string
+	}{
+		{"untrusted external host", "https://evil.example/approve/tfl_1"},
+		{"userinfo credential spoofing", "https://attacker@www.packagemaze.com/approve/tfl_1"},
+		{"terminal escape sequence", "https://www.packagemaze.com/approve/tfl_1\x1b[31m"},
+		{"non-https scheme", "javascript:alert(1)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded, _ := json.Marshal(tc.approvalURL)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"flow_id":"tfl_1","collect_secret":"collect_1","approval_url":` + string(encoded) + `,"expires_at":"2026-11-20T10:10:00Z","interval_seconds":2}`))
+			}))
+			defer server.Close()
+			opened := false
+			var stderr bytes.Buffer
+			_, err := Run(context.Background(), Config{
+				Organization: "acme",
+				APIURL:       server.URL + "/v1",
+			}, Dependencies{
+				ConfigDir:   func() (string, error) { return t.TempDir(), nil },
+				HTTPClient:  server.Client(),
+				Hostname:    func() (string, error) { return "laptop", nil },
+				OpenBrowser: func(string) error { opened = true; return nil },
+				Now:         func() time.Time { return time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC) },
+				Stderr:      &stderr,
+			})
+			if err == nil {
+				t.Fatalf("expected approval URL %q to be rejected", tc.approvalURL)
+			}
+			if opened {
+				t.Fatalf("browser was opened for untrusted approval URL %q", tc.approvalURL)
+			}
+		})
+	}
+}
+
+func TestLoginRejectsMismatchedCollectedOrganization(t *testing.T) {
+	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){
+		func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"status":"collected","token_secret":"` + secret + `","token_id":"tok_1","token_name":"maze CLI on laptop","access":"read","feed_selection":{"kind":"selected","feed_ids":["feed_npm"]},"feeds":[{"id":"feed_npm","name":"npm"}],"expires_at":"2027-05-19T10:00:00Z","organization":{"id":"org_2","name":"Other Org","slug":"other-org"}}`))
+		},
+	}}
+	_, configDir, _, err := run(t, fake, Config{Organization: "acme"})
+	if err == nil || !strings.Contains(err.Error(), "not the requested Organization") {
+		t.Fatalf("expected organization mismatch error, got %v", err)
+	}
+	if _, statErr := os.Stat(CredentialsPath(configDir)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("mismatched collected organization still wrote credentials profile")
+	}
+}
+
+func TestLoginCapsServerPollIntervalAndFlowLifetime(t *testing.T) {
+	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/token-flows":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"flow_id":"tfl_1","collect_secret":"collect_1","approval_url":"https://www.packagemaze.com/approve/tfl_1","expires_at":"2099-01-01T00:00:00Z","interval_seconds":999999}`))
+		case "/v1/auth/token-flows/tfl_1/collect":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"pending","expires_at":"2099-01-01T00:00:00Z"}`))
+		}
+	}))
+	defer server.Close()
+	var waits []time.Duration
+	var totalWaited time.Duration
+	_, err := Run(context.Background(), Config{
+		Organization: "acme",
+		APIURL:       server.URL + "/v1",
+	}, Dependencies{
+		ConfigDir:   func() (string, error) { return t.TempDir(), nil },
+		HTTPClient:  server.Client(),
+		Hostname:    func() (string, error) { return "laptop", nil },
+		OpenBrowser: func(string) error { return nil },
+		Now:         func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			totalWaited += d
+			now = now.Add(d)
+			return nil
+		},
+		Stderr: &bytes.Buffer{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected capped flow expiration error, got %v", err)
+	}
+	if len(waits) == 0 {
+		t.Fatal("expected at least one bounded poll wait")
+	}
+	for _, w := range waits {
+		if w > maxPollInterval {
+			t.Fatalf("wait %v exceeded maxPollInterval %v", w, maxPollInterval)
+		}
+	}
+	if totalWaited > maxFlowLifetime {
+		t.Fatalf("total waited %v exceeded maxFlowLifetime %v", totalWaited, maxFlowLifetime)
+	}
+}
+
+func TestLoginClientDoesNotFollowRedirects(t *testing.T) {
+	redirectHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+
+	err := Client{APIURL: api.URL, HTTPClient: api.Client()}.Verify(context.Background(), secret, "feed_npm")
+	if err == nil {
+		t.Fatal("expected redirect refusal error")
+	}
+	if redirectHits != 0 {
+		t.Fatalf("login client followed redirect %d times", redirectHits)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestLoginClientRedactsAndSanitizesTransportErrors(t *testing.T) {
+	const rawSecret = "plain-transport-secret-999"
+	client := Client{
+		APIURL: "https://api.packagemaze.com/v1",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("malformed header echoing " + rawSecret + " and pm_leak_123\x1b[31m\nforged")
+			}),
+		},
+	}
+	err := client.Verify(context.Background(), rawSecret, "feed_npm")
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if strings.Contains(err.Error(), rawSecret) || strings.Contains(err.Error(), "pm_leak_123") {
+		t.Fatalf("secret leaked in transport error: %q", err.Error())
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\r\n") {
+		t.Fatalf("control characters leaked in transport error: %q", err.Error())
+	}
+}
+
+func TestSaveProfileRejectsInvalidProfileAndOrganization(t *testing.T) {
+	path := CredentialsPath(t.TempDir())
+	if err := SaveProfile(path, "../escape", Profile{Organization: "acme", Token: secret}); err == nil {
+		t.Fatal("expected invalid profile name to be rejected")
+	}
+	if err := SaveProfile(path, "acme", Profile{Organization: "../other", Token: secret}); err == nil {
+		t.Fatal("expected invalid organization slug to be rejected")
 	}
 }

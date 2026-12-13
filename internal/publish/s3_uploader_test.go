@@ -235,6 +235,89 @@ func TestS3MultipartUploaderPreservesIdentityWhenCompletionIsUncertain(t *testin
 	}
 }
 
+func TestS3MultipartUploaderRejectsTruncatedEmptyListPartsPage(t *testing.T) {
+	path := writeTempArtifact(t, "package-1.0.0.tgz", "artifact bytes")
+	artifact := s3UploadArtifact(t, path)
+	artifact.Upload.UploadID = "server-upload-123"
+	recorder := &s3RequestRecorder{listResponses: []string{
+		`<ListPartsResult><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker></ListPartsResult>`,
+	}}
+	uploader := &S3MultipartUploader{HTTPClient: recorder}
+
+	_, err := uploader.Upload(context.Background(), artifact, path, UploadOptions{Resume: true}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "inspect prior Artifact transfer progress") {
+		t.Fatalf("expected truncated empty page rejection, got %v", err)
+	}
+	if recorder.listCalls != 1 {
+		t.Fatalf("list calls = %d, want 1", recorder.listCalls)
+	}
+}
+
+func TestS3MultipartUploaderCapsListPartsPagination(t *testing.T) {
+	path := writeTempArtifact(t, "package-1.0.0.tgz", "artifact bytes")
+	artifact := s3UploadArtifact(t, path)
+	artifact.Upload.UploadID = "server-upload-123"
+	recorder := &s3RequestRecorder{listResponses: []string{
+		`<ListPartsResult><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><ETag>"part-etag-1"</ETag><Size>14</Size></Part></ListPartsResult>`,
+		`<ListPartsResult><IsTruncated>true</IsTruncated><NextPartNumberMarker>2</NextPartNumberMarker><Part><PartNumber>1</PartNumber><ETag>"part-etag-1"</ETag><Size>14</Size></Part></ListPartsResult>`,
+	}}
+	uploader := &S3MultipartUploader{HTTPClient: recorder}
+
+	_, err := uploader.Upload(context.Background(), artifact, path, UploadOptions{Resume: true}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "inspect prior Artifact transfer progress") {
+		t.Fatalf("expected pagination cap error, got %v", err)
+	}
+	if recorder.listCalls > 1 {
+		t.Fatalf("list calls = %d, expected cap at 1 page for 1-part artifact", recorder.listCalls)
+	}
+}
+
+func TestS3MultipartUploaderSanitizesAndRedactsUploadPartErrors(t *testing.T) {
+	path := writeTempArtifact(t, "package-1.0.0.tgz", "artifact bytes")
+	artifact := s3UploadArtifact(t, path)
+	artifact.Upload.UploadID = "server-upload-123"
+	uploader := &S3MultipartUploader{
+		HTTPClient: failingS3HTTPClient{
+			err: errors.New("denied for access-key secret-key session-token pm_token_leak\x1b[31m\nspoof"),
+		},
+	}
+
+	_, err := uploader.Upload(context.Background(), artifact, path, UploadOptions{}, io.Discard)
+	if err == nil {
+		t.Fatal("expected upload error")
+	}
+	for _, secretValue := range []string{"access-key", "secret-key", "session-token", "pm_token_leak"} {
+		if strings.Contains(err.Error(), secretValue) {
+			t.Fatalf("secret %q leaked in upload error: %q", secretValue, err.Error())
+		}
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\r\n") {
+		t.Fatalf("control characters leaked in upload error: %q", err.Error())
+	}
+}
+
+func TestNewS3MultipartUploaderConfiguresTimeoutAndBlocksRedirects(t *testing.T) {
+	uploader := NewS3MultipartUploader()
+	httpClient, ok := uploader.HTTPClient.(*http.Client)
+	if !ok || httpClient == nil {
+		t.Fatalf("HTTPClient = %T", uploader.HTTPClient)
+	}
+	if httpClient.Timeout <= 0 {
+		t.Fatalf("expected positive default HTTP timeout, got %v", httpClient.Timeout)
+	}
+	if httpClient.CheckRedirect == nil || !errors.Is(httpClient.CheckRedirect(nil, nil), http.ErrUseLastResponse) {
+		t.Fatal("expected default S3 HTTP client to refuse redirects")
+	}
+}
+
+type failingS3HTTPClient struct {
+	err error
+}
+
+func (c failingS3HTTPClient) Do(*http.Request) (*http.Response, error) {
+	return nil, c.err
+}
+
 func s3UploadArtifact(t *testing.T, path string) PlannedArtifact {
 	t.Helper()
 	var artifact PlannedArtifact

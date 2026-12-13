@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/ci"
 	mazeendpoint "github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
 	"github.com/packagemaze/maze-cli/internal/version"
 )
@@ -29,9 +31,12 @@ import (
 const (
 	DefaultPackageClientURL   = mazeendpoint.DefaultPackageClientURL
 	DefaultTokenEnv           = mazeendpoint.DefaultTokenEnv
+	defaultHTTPTimeout        = 30 * time.Second
 	maxMultipartParts         = 10_000
 	maxMultipartPartSizeBytes = 64 * 1024 * 1024
 	maxConcurrentArtifacts    = 2
+	maxWaitInterval           = 30 * time.Second
+	maxWaitTimeout            = 30 * time.Minute
 	minMultipartPartSizeBytes = 5 * 1024 * 1024
 )
 
@@ -249,7 +254,27 @@ const (
 const rejectedRunFailsPublish = true
 
 func (approval PublishApproval) link() string {
-	return firstNonEmpty(approval.RunURL, approval.ApprovalURL)
+	if link := safeApprovalLink(approval.RunURL); link != "" {
+		return link
+	}
+	return safeApprovalLink(approval.ApprovalURL)
+}
+
+func safeApprovalLink(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r < 0x21 || r > 0x7e {
+			return ""
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil {
+		return ""
+	}
+	return servertext.Line(trimmed)
 }
 
 type Diagnostic struct {
@@ -287,11 +312,11 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string {
-	detail := strings.TrimSpace(e.Detail)
+	detail := servertext.Line(e.Detail)
 	if detail == "" {
 		detail = http.StatusText(e.StatusCode)
 	}
-	if reason := strings.TrimSpace(e.Reason); e.StatusCode == http.StatusForbidden && reason != "" {
+	if reason := servertext.Line(e.Reason); e.StatusCode == http.StatusForbidden && reason != "" {
 		return fmt.Sprintf("PackageMaze refused the publish: %s", reason)
 	}
 	if e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden {
@@ -309,7 +334,7 @@ type MalformedResponseError struct {
 }
 
 func (e *MalformedResponseError) Error() string {
-	return fmt.Sprintf("PackageMaze publish response from %s was not valid JSON", e.Endpoint)
+	return fmt.Sprintf("PackageMaze publish response from %s was not valid JSON", servertext.Line(e.Endpoint))
 }
 
 func (e *MalformedResponseError) Unwrap() error {
@@ -368,18 +393,15 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	if err != nil {
 		return Result{}, ResolvedConfig{}, err
 	}
-	if err := validatePlan(session, resolved); err != nil {
+	if err := validatePlan(session, resolved, facts); err != nil {
 		return Result{}, ResolvedConfig{}, err
-	}
-	if len(session.Plan.Artifacts) != len(paths) {
-		return Result{}, ResolvedConfig{}, fmt.Errorf("PackageMaze publish plan returned %d artifacts for %d local paths", len(session.Plan.Artifacts), len(paths))
 	}
 	if err := updatePublicationResumeExpiry(deps.ResumeStore, resumeKey, requestID, session.PublishSession.ExpiresAt, dependencyNow(deps)); err != nil {
 		return Result{}, ResolvedConfig{}, err
 	}
 	progress := &lockedWriter{writer: reporter}
 	for _, artifact := range session.Plan.Artifacts {
-		if _, err := fmt.Fprintf(reporter, "Uploading %s\n", artifact.Artifact.Filename); err != nil {
+		if _, err := fmt.Fprintf(reporter, "Uploading %s\n", servertext.Line(artifact.Artifact.Filename)); err != nil {
 			return Result{}, ResolvedConfig{}, err
 		}
 	}
@@ -426,13 +448,25 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 func reportPublishApproval(result Result, reporter io.Writer) error {
 	var rejected []string
 	for _, held := range heldVersions(result) {
+		label := servertext.Line(held.label)
+		link := held.approval.link()
 		switch held.approval.State {
 		case PublishApprovalAwaiting:
-			if _, err := fmt.Fprintf(reporter, "%s is waiting for an Organization Admin's approval: %s\n", held.label, held.approval.link()); err != nil {
+			var err error
+			if link != "" {
+				_, err = fmt.Fprintf(reporter, "%s is waiting for an Organization Admin's approval: %s\n", label, link)
+			} else {
+				_, err = fmt.Fprintf(reporter, "%s is waiting for an Organization Admin's approval\n", label)
+			}
+			if err != nil {
 				return err
 			}
 		case PublishApprovalRejected:
-			rejected = append(rejected, fmt.Sprintf("%s will not be published: an Organization Admin rejected its Run: %s", held.label, held.approval.link()))
+			if link != "" {
+				rejected = append(rejected, fmt.Sprintf("%s will not be published: an Organization Admin rejected its Run: %s", label, link))
+			} else {
+				rejected = append(rejected, fmt.Sprintf("%s will not be published: an Organization Admin rejected its Run", label))
+			}
 		}
 	}
 	if len(rejected) == 0 {
@@ -474,10 +508,10 @@ func heldVersions(result Result) []heldVersion {
 }
 
 func artifactLabel(artifact ArtifactResult) string {
-	name := strings.TrimSpace(artifact.PackageName)
-	packageVersion := strings.TrimSpace(artifact.PackageVersion)
+	name := servertext.Line(artifact.PackageName)
+	packageVersion := servertext.Line(artifact.PackageVersion)
 	if name == "" || packageVersion == "" {
-		return artifact.Filename
+		return servertext.Line(artifact.Filename)
 	}
 	return name + "@" + packageVersion
 }
@@ -551,7 +585,7 @@ func transferOnePlannedArtifact(ctx context.Context, client Client, uploader Upl
 	if uploadErr != nil {
 		var uncertain *artifactTransferCompletionUncertainError
 		if !errors.As(uploadErr, &uncertain) {
-			return fmt.Errorf("upload %s: %w", artifact.Artifact.Filename, uploadErr)
+			return fmt.Errorf("upload %s: %w", servertext.Line(artifact.Artifact.Filename), uploadErr)
 		}
 	}
 	if err := client.CompleteUpload(ctx, token, artifact.Completion, upload); err != nil {
@@ -688,19 +722,19 @@ func Write(result Result, format Format, writer io.Writer) error {
 		if result.Resumed {
 			resumed = " resumed"
 		}
-		_, err := fmt.Fprintf(writer, "Publish Session %s %s%s\n", result.PublishSessionID, result.State, resumed)
+		_, err := fmt.Fprintf(writer, "Publish Session %s %s%s\n", servertext.Line(result.PublishSessionID), servertext.Line(result.State), resumed)
 		if err != nil {
 			return err
 		}
 		for _, artifact := range result.Artifacts {
-			packageLabel := strings.TrimSpace(artifact.PackageName)
-			if strings.TrimSpace(artifact.PackageVersion) != "" {
-				packageLabel += "@" + artifact.PackageVersion
+			packageLabel := servertext.Line(artifact.PackageName)
+			if packageVersion := servertext.Line(artifact.PackageVersion); packageVersion != "" {
+				packageLabel += "@" + packageVersion
 			}
 			if packageLabel == "" {
 				packageLabel = "package pending"
 			}
-			if _, err := fmt.Fprintf(writer, "%s %s %s\n", artifact.Filename, artifact.State, packageLabel); err != nil {
+			if _, err := fmt.Fprintf(writer, "%s %s %s\n", servertext.Line(artifact.Filename), servertext.Line(artifact.State), packageLabel); err != nil {
 				return err
 			}
 		}
@@ -762,18 +796,23 @@ func newPublicationRequestID() (string, error) {
 	return "publication_request_" + hex.EncodeToString(random[:]), nil
 }
 
+func boundedSeconds(seconds int, defaultDuration time.Duration, maxDuration time.Duration) time.Duration {
+	if seconds <= 0 {
+		return defaultDuration
+	}
+	maxSeconds := int64(maxDuration / time.Second)
+	if int64(seconds) > maxSeconds {
+		return maxDuration
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func waitForStatus(ctx context.Context, client Client, token string, wait WaitInstruction, sleep func(context.Context, time.Duration) error) (PublishSessionStatusResponse, error) {
 	if strings.TrimSpace(wait.URL) == "" {
 		return PublishSessionStatusResponse{}, fmt.Errorf("PackageMaze publish plan did not include a status URL")
 	}
-	interval := time.Duration(wait.IntervalSeconds) * time.Second
-	if interval <= 0 {
-		interval = 2 * time.Second
-	}
-	timeout := time.Duration(wait.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 30 * time.Minute
-	}
+	interval := boundedSeconds(wait.IntervalSeconds, 2*time.Second, maxWaitInterval)
+	timeout := boundedSeconds(wait.TimeoutSeconds, maxWaitTimeout, maxWaitTimeout)
 	if sleep == nil {
 		sleep = func(ctx context.Context, d time.Duration) error {
 			timer := time.NewTimer(d)
@@ -798,16 +837,21 @@ func waitForStatus(ctx context.Context, client Client, token string, wait WaitIn
 		case "ready", "error":
 			return status, nil
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return last, fmt.Errorf("PackageMaze publish did not reach ready before the wait timeout")
 		}
-		if err := sleep(ctx, interval); err != nil {
+		waitDuration := interval
+		if waitDuration > remaining {
+			waitDuration = remaining
+		}
+		if err := sleep(ctx, waitDuration); err != nil {
 			return last, err
 		}
 	}
 }
 
-func validatePlan(response CreatePublishSessionResponse, config ResolvedConfig) error {
+func validatePlan(response CreatePublishSessionResponse, config ResolvedConfig, facts []ArtifactFact) error {
 	if response.SchemaVersion != 1 || response.Plan.SchemaVersion != 1 {
 		return fmt.Errorf("PackageMaze publish plan version is unsupported")
 	}
@@ -817,17 +861,29 @@ func validatePlan(response CreatePublishSessionResponse, config ResolvedConfig) 
 	if !containsString(response.Plan.Capabilities, "prepared_s3_multipart_upload_v1") {
 		return fmt.Errorf("PackageMaze publish plan does not support prepared Artifact transfer")
 	}
+	if !validPlanIdentifier(response.PublishSession.ID) {
+		return fmt.Errorf("PackageMaze publish plan session identifier is invalid")
+	}
+	if len(response.Plan.Artifacts) != len(facts) {
+		return fmt.Errorf("PackageMaze publish plan returned %d artifacts for %d local paths", len(response.Plan.Artifacts), len(facts))
+	}
 	if strings.TrimSpace(response.Plan.Wait.URL) != "" {
-		if err := validatePackageMazePlanURL("status", config, response.Plan.Wait.URL, "publish-sessions", ""); err != nil {
+		if err := validateStatusPlanURL(config, response); err != nil {
 			return err
 		}
 	}
-	for _, artifact := range response.Plan.Artifacts {
+	for index, artifact := range response.Plan.Artifacts {
 		if artifact.Upload.Kind != "s3_multipart_upload_v1" {
 			return fmt.Errorf("PackageMaze publish plan upload kind is unsupported")
 		}
 		if err := validateS3UploadPlan(artifact); err != nil {
 			return err
+		}
+		expectedFact := facts[index]
+		if artifact.Artifact.Filename != expectedFact.Filename ||
+			artifact.Artifact.SizeBytes != expectedFact.SizeBytes ||
+			!strings.EqualFold(artifact.Artifact.SHA256, expectedFact.SHA256) {
+			return fmt.Errorf("PackageMaze publish plan artifact metadata does not match local file %s", servertext.Line(expectedFact.Filename))
 		}
 		if artifact.Completion.Method != http.MethodPost {
 			return fmt.Errorf("PackageMaze publish plan completion method is unsupported")
@@ -839,16 +895,57 @@ func validatePlan(response CreatePublishSessionResponse, config ResolvedConfig) 
 	return nil
 }
 
+func validPlanIdentifier(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed != value || trimmed == "." || trimmed == ".." {
+		return false
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r >= 0x7f || r == '/' || r == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func expectedControlRoutePrefix(feed string, collection string) (string, error) {
+	org, feedName, ok := mazeendpoint.SplitFeedSlug(feed)
+	if !ok {
+		return "", fmt.Errorf("--feed must be in org/feed form")
+	}
+	return "/" + url.PathEscape(org) + "/" + url.PathEscape(feedName) + "/-/packagemaze/v1/" + collection + "/", nil
+}
+
+func validateStatusPlanURL(config ResolvedConfig, response CreatePublishSessionResponse) error {
+	if err := validatePackageMazePlanURL("status", config, response.Plan.Wait.URL, "publish-sessions", ""); err != nil {
+		return err
+	}
+	prefix, err := expectedControlRoutePrefix(config.Feed, "publish-sessions")
+	if err != nil {
+		return err
+	}
+	parsed, _ := url.Parse(response.Plan.Wait.URL)
+	expected := prefix + url.PathEscape(response.PublishSession.ID)
+	if parsed.EscapedPath() != expected {
+		return fmt.Errorf("PackageMaze publish plan status URL is outside the expected PackageMaze control route")
+	}
+	return nil
+}
+
 func validateCompletionPlanURL(config ResolvedConfig, response CreatePublishSessionResponse, artifact PlannedArtifact) error {
-	if strings.TrimSpace(artifact.PublicationAttemptID) == "" || strings.TrimSpace(artifact.Upload.UploadID) == "" {
+	if !validPlanIdentifier(artifact.PublicationAttemptID) || strings.TrimSpace(artifact.Upload.UploadID) == "" {
 		return fmt.Errorf("PackageMaze prepared upload plan is incomplete")
 	}
 	if err := validatePackageMazePlanURL("completion", config, artifact.Completion.URL, "publish-sessions", "/complete"); err != nil {
 		return err
 	}
+	prefix, err := expectedControlRoutePrefix(config.Feed, "publish-sessions")
+	if err != nil {
+		return err
+	}
 	parsed, _ := url.Parse(artifact.Completion.URL)
-	expected := "/" + url.PathEscape(response.PublishSession.ID) + "/artifacts/" + url.PathEscape(artifact.PublicationAttemptID) + "/complete"
-	if !strings.HasSuffix(parsed.EscapedPath(), expected) {
+	expected := prefix + url.PathEscape(response.PublishSession.ID) + "/artifacts/" + url.PathEscape(artifact.PublicationAttemptID) + "/complete"
+	if parsed.EscapedPath() != expected {
 		return fmt.Errorf("PackageMaze publish plan completion URL does not match the returned Plan")
 	}
 	return nil
@@ -861,6 +958,29 @@ func containsString(values []string, expected string) bool {
 		}
 	}
 	return false
+}
+
+func validateCleanPlanPath(label string, parsed *url.URL) error {
+	if parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
+		return fmt.Errorf("PackageMaze publish plan %s URL is outside the expected PackageMaze control route", label)
+	}
+	escaped := parsed.EscapedPath()
+	if escaped == "" || !strings.HasPrefix(escaped, "/") {
+		return fmt.Errorf("PackageMaze publish plan %s URL is outside the expected PackageMaze control route", label)
+	}
+	lower := strings.ToLower(escaped)
+	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(escaped, `\`) {
+		return fmt.Errorf("PackageMaze publish plan %s URL is outside the expected PackageMaze control route", label)
+	}
+	for _, segment := range strings.Split(escaped[1:], "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return fmt.Errorf("PackageMaze publish plan %s URL is outside the expected PackageMaze control route", label)
+		}
+	}
+	if path.Clean(escaped) != escaped {
+		return fmt.Errorf("PackageMaze publish plan %s URL is outside the expected PackageMaze control route", label)
+	}
+	return nil
 }
 
 func validatePackageMazePlanURL(label string, config ResolvedConfig, value string, collection string, suffix string) error {
@@ -878,17 +998,16 @@ func validatePackageMazePlanURL(label string, config ResolvedConfig, value strin
 	if err != nil {
 		return fmt.Errorf("PackageMaze publish plan %s URL is invalid", label)
 	}
-	if parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
-		return fmt.Errorf("PackageMaze publish plan %s URL is outside the expected PackageMaze control route", label)
-	}
 	if !sameOrigin(base, parsed) {
 		return fmt.Errorf("PackageMaze publish plan %s URL must stay on the configured PackageMaze origin", label)
 	}
-	org, feed, ok := strings.Cut(config.Feed, "/")
-	if !ok {
-		return fmt.Errorf("--feed must be in org/feed form")
+	if err := validateCleanPlanPath(label, parsed); err != nil {
+		return err
 	}
-	expectedPrefix := "/" + url.PathEscape(org) + "/" + url.PathEscape(feed) + "/-/packagemaze/v1/" + collection + "/"
+	expectedPrefix, err := expectedControlRoutePrefix(config.Feed, collection)
+	if err != nil {
+		return err
+	}
 	if !strings.HasPrefix(parsed.EscapedPath(), expectedPrefix) || !strings.HasSuffix(parsed.EscapedPath(), suffix) {
 		return fmt.Errorf("PackageMaze publish plan %s URL is outside the expected PackageMaze control route", label)
 	}
@@ -919,7 +1038,7 @@ func validateS3UploadPlan(artifact PlannedArtifact) error {
 		return fmt.Errorf("PackageMaze publish plan artifact size is invalid")
 	}
 	if artifact.Artifact.SizeBytes > 0 {
-		partCount := (artifact.Artifact.SizeBytes + partSize - 1) / partSize
+		partCount := (artifact.Artifact.SizeBytes-1)/partSize + 1
 		if partCount > maxMultipartParts {
 			return fmt.Errorf("PackageMaze publish plan requires too many transfer parts")
 		}
@@ -983,7 +1102,7 @@ func publishStatusError(status PublishSessionStatusResponse) error {
 	var messages []string
 	for _, artifact := range status.Artifacts {
 		if artifact.Error != nil {
-			messages = append(messages, fmt.Sprintf("%s: %s", artifact.Artifact.Filename, artifact.Error.Message))
+			messages = append(messages, fmt.Sprintf("%s: %s", servertext.Line(artifact.Artifact.Filename), servertext.Line(artifact.Error.Message)))
 		}
 	}
 	if len(messages) == 0 {
@@ -1092,14 +1211,29 @@ type HTTPClient struct {
 }
 
 func NewClient(baseURL string, allowInsecureLocalhost bool, httpClient *http.Client) *HTTPClient {
-	if httpClient == nil {
-		httpClient = http.DefaultClient
+	var cloned http.Client
+	if httpClient != nil {
+		cloned = *httpClient
+	} else {
+		cloned.Timeout = defaultHTTPTimeout
+	}
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	return &HTTPClient{
 		allowInsecureLocalhost: allowInsecureLocalhost,
 		baseURL:                strings.TrimRight(baseURL, "/"),
-		httpClient:             httpClient,
+		httpClient:             &cloned,
 	}
+}
+
+type publishTransportError struct {
+	message   string
+	retryable bool
+}
+
+func (e *publishTransportError) Error() string {
+	return fmt.Sprintf("PackageMaze publish request failed: %s", e.message)
 }
 
 func (c *HTTPClient) CreateSession(ctx context.Context, feed string, token string, request CreatePublishSessionRequest) (CreatePublishSessionResponse, error) {
@@ -1137,6 +1271,10 @@ func retryablePackageMazeRequestError(ctx context.Context, err error) bool {
 		return status.StatusCode == http.StatusRequestTimeout ||
 			status.StatusCode == http.StatusTooManyRequests ||
 			status.StatusCode >= http.StatusInternalServerError
+	}
+	var transport *publishTransportError
+	if errors.As(err, &transport) {
+		return transport.retryable
 	}
 	var networkError net.Error
 	return errors.As(err, &networkError)
@@ -1194,7 +1332,7 @@ func validateSameOriginPlanURL(label string, baseURL string, value string) error
 	if !sameOrigin(base, parsed) {
 		return fmt.Errorf("PackageMaze publish plan %s URL must stay on the configured PackageMaze origin", label)
 	}
-	return nil
+	return validateCleanPlanPath(label, parsed)
 }
 
 func sameOrigin(left *url.URL, right *url.URL) bool {
@@ -1242,14 +1380,26 @@ func (c *HTTPClient) doJSONBytes(ctx context.Context, method string, endpoint st
 	}
 	response, err := c.httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("PackageMaze publish request failed: %w", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var networkError net.Error
+		retryable := errors.As(err, &networkError)
+		message := servertext.Line(err.Error(), token)
+		if message == "" {
+			message = "request failed"
+		}
+		return &publishTransportError{
+			message:   message,
+			retryable: retryable,
+		}
 	}
 	defer response.Body.Close()
 	if !containsStatus(expectedStatuses, response.StatusCode) {
-		reason, detail := responseDetail(response.Body)
+		reason, detail := responseDetail(response.Body, token)
 		return &StatusError{
 			StatusCode: response.StatusCode,
-			Endpoint:   endpoint,
+			Endpoint:   servertext.Line(endpoint, token),
 			Reason:     reason,
 			Detail:     detail,
 		}
@@ -1258,7 +1408,7 @@ func (c *HTTPClient) doJSONBytes(ctx context.Context, method string, endpoint st
 		return nil
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 4*1024*1024)).Decode(out); err != nil {
-		return &MalformedResponseError{Endpoint: endpoint, Err: err}
+		return &MalformedResponseError{Endpoint: servertext.Line(endpoint, token), Err: err}
 	}
 	return nil
 }
@@ -1274,7 +1424,7 @@ func containsStatus(values []int, expected int) bool {
 
 // responseDetail returns the reason PackageMaze stated in detail (a string or
 // detail.message), and the text to show: that reason, or else the body.
-func responseDetail(reader io.Reader) (string, string) {
+func responseDetail(reader io.Reader, secrets ...string) (string, string) {
 	content, err := io.ReadAll(io.LimitReader(reader, 64*1024))
 	if err != nil {
 		return "", ""
@@ -1285,12 +1435,14 @@ func responseDetail(reader io.Reader) (string, string) {
 	if err := json.Unmarshal(content, &payload); err == nil {
 		switch detail := payload.Detail.(type) {
 		case string:
-			return detail, detail
+			clean := servertext.Line(detail, secrets...)
+			return clean, clean
 		case map[string]any:
 			if message, ok := detail["message"].(string); ok {
-				return message, message
+				clean := servertext.Line(message, secrets...)
+				return clean, clean
 			}
 		}
 	}
-	return "", strings.TrimSpace(string(content))
+	return "", servertext.Line(string(content), secrets...)
 }
