@@ -183,23 +183,33 @@ func TestDoctorOfflineReadsNoProfile(t *testing.T) {
 }
 
 func TestDoctorWarnsAboutAnExpiredProfileOrOneForAnotherAPI(t *testing.T) {
-	stale := savedProfile("acme")
-	stale.ExpiresAt = profileNow.Add(-time.Hour).Format(time.RFC3339)
-	stale.PackageClientURL = "https://pkg.staging.packagemaze.com"
-	configDir := profileConfigDir(t, map[string]login.Profile{"work": stale})
+	expiredOnly := savedProfile("acme")
+	expiredOnly.ExpiresAt = profileNow.Add(-time.Hour).Format(time.RFC3339)
 	prober := acceptingProber()
-	report, _ := runWithProfiles(t, Config{}, nil, configDir, prober)
+	report, _ := runWithProfiles(t, Config{}, nil, profileConfigDir(t, map[string]login.Profile{"work": expiredOnly}), prober)
 	expired := requireCode(t, report, "token_profile_expired", StatusWarning)
 	if !strings.Contains(expired.Summary, "expired at 2026-11-20T11:00:00Z") || !strings.Contains(expired.Remediation, "maze auth login --org acme --profile work") {
 		t.Fatalf("expired = %#v", expired)
 	}
+	if len(prober.requests) != 1 {
+		t.Fatalf("expected live check to run for same-domain expired profile: %#v", prober.requests)
+	}
+
+	stale := savedProfile("acme")
+	stale.ExpiresAt = profileNow.Add(-time.Hour).Format(time.RFC3339)
+	stale.PackageClientURL = "https://pkg.staging.packagemaze.com"
+	configDir := profileConfigDir(t, map[string]login.Profile{"work": stale})
+	prober = acceptingProber()
+	report, _ = runWithProfiles(t, Config{}, nil, configDir, prober)
+	requireCode(t, report, "token_profile_expired", StatusWarning)
 	other := requireCode(t, report, "token_profile_other_api", StatusWarning)
 	if !strings.Contains(other.Summary, "https://pkg.staging.packagemaze.com") || !strings.Contains(other.Summary, "https://pkg.packagemaze.com") {
 		t.Fatalf("other domain = %#v", other)
 	}
-	if len(prober.requests) != 1 {
-		t.Fatalf("the live check still runs: %#v", prober.requests)
+	if len(prober.requests) != 0 {
+		t.Fatalf("other-domain profile Token must never be sent to another Package Client Domain: %#v", prober.requests)
 	}
+	requireNotChecked(t, report, "live_token_check", "another Package Client Domain")
 
 	same := savedProfile("acme")
 	same.PackageClientURL = "https://pkg.packagemaze.com/"

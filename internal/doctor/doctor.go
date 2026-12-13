@@ -11,10 +11,15 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/ci"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
 )
 
-const maxProbedFeeds = 4
+const (
+	maxProbedFeeds          = 4
+	maxListedCommittedFeeds = 8
+	maxCIFeedMismatchChecks = 32
+)
 
 var ErrChecksFailed = errors.New("maze doctor found failing checks")
 
@@ -129,7 +134,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 
 	notChecked := project.notes
 	for _, skipped := range project.skipped {
-		notChecked = append(notChecked, NotChecked{Check: "unreadable_file", Reason: fmt.Sprintf("%s is not a regular file under %d bytes and was not read.", skipped, maxConfigFileBytes)})
+		notChecked = append(notChecked, NotChecked{Check: "unreadable_file", Reason: fmt.Sprintf("%s is not a regular file under %d bytes and was not read.", servertext.Line(skipped), maxConfigFileBytes)})
 	}
 	switch {
 	case len(feeds) == 0:
@@ -146,7 +151,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 			}
 			prober = NewHTTPProber(httpClient, resolved.AllowInsecureLocalhost)
 		}
-		probed, notes := probeFeeds(ctx, prober, feeds, tokensByOrganization(results))
+		probed, notes := probeFeeds(ctx, prober, feeds, tokensByOrganization(results), otherDomainOrganizations(results))
 		checks = append(checks, probed...)
 		notChecked = append(notChecked, notes...)
 	}
@@ -165,7 +170,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 		NotChecked:    notChecked,
 		Docs:          []string{DocsFixAFailingInstall, DocsAgentQuickstart},
 	}
-	if len(feeds) == 0 {
+	if len(feeds) == 0 && report.Status != StatusFail {
 		report.Status = StatusNotSetUp
 	}
 	report.NextStep = nextStep(report.Status)
@@ -340,11 +345,30 @@ func ciFeedChecks(declarations []Declaration, committed map[string]bool) []Check
 	if len(committed) == 0 {
 		return nil
 	}
-	committedNames := strings.Join(sortedKeys(committed), ", ")
+	keys := sortedKeys(committed)
+	var committedNames string
+	if len(keys) > maxListedCommittedFeeds {
+		committedNames = fmt.Sprintf("%s, and %d more", strings.Join(keys[:maxListedCommittedFeeds], ", "), len(keys)-maxListedCommittedFeeds)
+	} else {
+		committedNames = strings.Join(keys, ", ")
+	}
+	type mismatchKey struct {
+		source string
+		slug   string
+	}
+	seen := map[mismatchKey]bool{}
 	var checks []Check
 	for _, declaration := range declarations {
 		if declaration.Client != githubActionsClient || declaration.Feed == nil || committed[declaration.Feed.Slug()] {
 			continue
+		}
+		key := mismatchKey{source: declaration.Source, slug: declaration.Feed.Slug()}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if len(checks) >= maxCIFeedMismatchChecks {
+			break
 		}
 		checks = append(checks, check(
 			"ci_feed_mismatch",
@@ -359,7 +383,7 @@ func ciFeedChecks(declarations []Declaration, committed map[string]bool) []Check
 // probeFeeds probes each configured Feed once and stops after the first sign
 // that PackageMaze cannot be reached or is throttling this client, so a run
 // never waits out several timeouts or feeds the throttle.
-func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens map[string]tokensource.Source) ([]Check, []NotChecked) {
+func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens map[string]tokensource.Source, otherDomain map[string]tokensource.Source) ([]Check, []NotChecked) {
 	var checks []Check
 	var notes []NotChecked
 	for position, feed := range feeds {
@@ -369,7 +393,11 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 		}
 		source, ok := tokens[feed.Organization]
 		if !ok {
-			notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; no Token was chosen for Organization %s.", feed.Slug(), feed.Organization)})
+			if other, mismatched := otherDomain[feed.Organization]; mismatched {
+				notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; profile %s belongs to another Package Client Domain.", feed.Slug(), servertext.Line(other.Name))})
+			} else {
+				notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; no Token was chosen for Organization %s.", feed.Slug(), feed.Organization)})
+			}
 			continue
 		}
 		result, protocol := probeFeed(ctx, prober, feed, source.Token)

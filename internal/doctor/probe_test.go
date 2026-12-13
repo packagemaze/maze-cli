@@ -223,3 +223,43 @@ func TestHTTPProberRedactsTheTokenItSentFromAPausedSentence(t *testing.T) {
 		t.Fatalf("result = %#v", result)
 	}
 }
+
+func TestHTTPProberSanitizesUsernameAndRedactsBase64BasicCredentials(t *testing.T) {
+	const token = "plain-pypi-secret-9876"
+	basic := base64.StdEncoding.EncodeToString([]byte("__token__:" + token))
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/acme/npm/-/whoami":
+			_, _ = writer.Write([]byte(`{"username":"kko\u001b[31m\n## Fake\u202e"}`))
+		case "/acme/pypi/simple/":
+			writer.WriteHeader(http.StatusForbidden)
+			_, _ = writer.Write([]byte(pausedBody("Echoed Basic " + basic + " header.")))
+		}
+	}))
+	defer server.Close()
+	domain, err := newPackageClientDomain(server.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prober := NewHTTPProber(server.Client(), true)
+
+	npm := prober.Probe(context.Background(), ProbeRequest{Feed: domain.feed("acme", "npm"), Protocol: ProtocolNpm, Token: token})
+	if npm.Outcome != ProbeAccepted || strings.ContainsAny(npm.Username, "\x1b\n\u202e") {
+		t.Fatalf("unsanitized username: %#v", npm)
+	}
+
+	pypi := prober.Probe(context.Background(), ProbeRequest{Feed: domain.feed("acme", "pypi"), Protocol: ProtocolPyPI, Token: token})
+	if pypi.Outcome != ProbeTokenPaused || strings.Contains(pypi.Reason, basic) || !strings.Contains(pypi.Reason, "[redacted]") {
+		t.Fatalf("base64 Basic credential leaked in paused reason: %#v", pypi)
+	}
+
+	unreachable := NewHTTPProber(&http.Client{Transport: failingTransport{}}, false).Probe(context.Background(), ProbeRequest{
+		Feed:     Feed{Organization: "acme", Name: "pypi", BaseURL: "https://pkg.example.test/acme/pypi/"},
+		Protocol: ProtocolPyPI,
+		Token:    token,
+	})
+	if unreachable.Outcome != ProbeUnreachable || strings.Contains(unreachable.Err.Error(), basic) {
+		t.Fatalf("base64 Basic credential leaked in transport error: %#v", unreachable)
+	}
+}

@@ -161,3 +161,54 @@ func TestResolveEachGivesEveryOrganizationItsOwnProfile(t *testing.T) {
 		t.Fatalf("CI reads only the profile it names: %+v", inCI)
 	}
 }
+
+func TestResolveWithholdsTokenOnOtherDomainAndBindsLegacyEmptyPackageClientURL(t *testing.T) {
+	other := saved("acme")
+	other.PackageClientURL = "https://pkg.staging.packagemaze.com"
+	source, err := Resolve(Lookup{
+		Env:              env(nil),
+		TokenEnv:         "MAZE_TOKEN",
+		ConfigDir:        savedProfiles(t, map[string]login.Profile{"work": other}),
+		PackageClientURL: packageClientURL,
+		Now:              func() time.Time { return now },
+	}, "acme")
+	if err != nil {
+		t.Fatalf("Resolve returned unexpected error: %v", err)
+	}
+	if source.Token != "" {
+		t.Fatalf("Source.Token was not withheld for ProblemOtherDomain: %q", source.Token)
+	}
+	if len(source.Problems) != 1 || source.Problems[0].Reason != ProblemOtherDomain {
+		t.Fatalf("Problems = %#v", source.Problems)
+	}
+
+	legacy := saved("acme")
+	legacy.PackageClientURL = ""
+	source, err = Resolve(Lookup{
+		Env:              env(nil),
+		TokenEnv:         "MAZE_TOKEN",
+		ConfigDir:        savedProfiles(t, map[string]login.Profile{"legacy": legacy}),
+		PackageClientURL: "https://pkg.other.example",
+		Now:              func() time.Time { return now },
+	}, "acme")
+	if err != nil {
+		t.Fatalf("Resolve legacy returned unexpected error: %v", err)
+	}
+	if source.Token != "" || len(source.Problems) != 1 || source.Problems[0].Reason != ProblemOtherDomain {
+		t.Fatalf("legacy profile without package_client_url failed open: %+v", source)
+	}
+
+	badOrg := saved("acme")
+	badOrg.Organization = "evil\x1b[31m\n## Fake"
+	_, err = Resolve(Lookup{
+		Env:              env(nil),
+		TokenEnv:         "MAZE_TOKEN",
+		Profile:          "bad",
+		ConfigDir:        savedProfiles(t, map[string]login.Profile{"bad": badOrg}),
+		PackageClientURL: packageClientURL,
+		Now:              func() time.Time { return now },
+	}, "acme")
+	if err == nil || strings.ContainsAny(err.Error(), "\x1b\n") {
+		t.Fatalf("invalid saved organization was not rejected/sanitized: %v", err)
+	}
+}

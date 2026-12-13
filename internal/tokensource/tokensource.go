@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/packagemaze/maze-cli/internal/ci"
+	"github.com/packagemaze/maze-cli/internal/endpoint"
 	"github.com/packagemaze/maze-cli/internal/login"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
 // ErrNotFound means no source holds a Token.
@@ -34,7 +36,7 @@ type Origin struct {
 // Label names the Token for a message: the variable, or the profile that saved it.
 func (o Origin) Label() string {
 	if o.Kind == KindProfile {
-		return "the Token saved in profile " + o.Name
+		return "the Token saved in profile " + servertext.Line(o.Name)
 	}
 	return o.Name
 }
@@ -98,17 +100,20 @@ func (p *ProfileProblem) Error() string {
 }
 
 func (p *ProfileProblem) Summary() string {
+	profile := servertext.Line(p.Profile)
 	if p.Reason == ProblemExpired {
-		return fmt.Sprintf("the Token saved in profile %s expired at %s", p.Profile, p.ExpiresAt.UTC().Format(time.RFC3339))
+		return fmt.Sprintf("the Token saved in profile %s expired at %s", profile, p.ExpiresAt.UTC().Format(time.RFC3339))
 	}
-	return fmt.Sprintf("profile %s was saved for the Package Client Domain %s, but this command uses %s", p.Profile, p.SavedDomain, p.PackageClientURL)
+	return fmt.Sprintf("profile %s was saved for the Package Client Domain %s, but this command uses %s", profile, servertext.Line(p.SavedDomain), servertext.Line(p.PackageClientURL))
 }
 
 func (p *ProfileProblem) Fix() string {
+	profile := servertext.Line(p.Profile)
+	org := servertext.Line(p.Organization)
 	if p.Reason == ProblemExpired {
-		return fmt.Sprintf("run maze auth login --org %s --profile %s", p.Organization, p.Profile)
+		return fmt.Sprintf("run maze auth login --org %s --profile %s", org, profile)
 	}
-	return fmt.Sprintf("pass --package-client-url %s, or run maze auth login --org %s --profile %s --package-client-url %s", p.SavedDomain, p.Organization, p.Profile, p.PackageClientURL)
+	return fmt.Sprintf("pass --package-client-url %s, or run maze auth login --org %s --profile %s --package-client-url %s", servertext.Line(p.SavedDomain), org, profile, servertext.Line(p.PackageClientURL))
 }
 
 // Resolve finds the Token for one Organization's Feeds.
@@ -144,10 +149,13 @@ func ResolveEach(lookup Lookup, organizations []string) []Result {
 	if requested != "" {
 		profile, ok := profiles[requested]
 		if !ok {
-			return same(organizations, Source{}, fmt.Errorf("profile %s is not in %s; run maze auth login --profile %s", requested, path, requested))
+			return same(organizations, Source{}, fmt.Errorf("profile %s is not in %s; run maze auth login --profile %s", servertext.Line(requested), path, servertext.Line(requested)))
+		}
+		if !endpoint.ValidFeedSegment(profile.Organization) {
+			return same(organizations, Source{}, fmt.Errorf("profile %s in %s has an invalid Organization", servertext.Line(requested), path))
 		}
 		if !servesAny(profile, organizations) {
-			return same(organizations, Source{}, fmt.Errorf("profile %s holds a Token for Organization %s, not %s", requested, profile.Organization, strings.Join(organizations, " or ")))
+			return same(organizations, Source{}, fmt.Errorf("profile %s holds a Token for Organization %s, not %s", servertext.Line(requested), servertext.Line(profile.Organization), strings.Join(organizations, " or ")))
 		}
 	}
 	results := make([]Result, 0, len(organizations))
@@ -216,20 +224,31 @@ func chooseProfile(profiles map[string]login.Profile, requested string, organiza
 }
 
 func fromProfile(name string, profile login.Profile, path string, lookup Lookup) (Source, error) {
+	if !endpoint.ValidFeedSegment(profile.Organization) {
+		return Source{}, fmt.Errorf("profile %s in %s has an invalid Organization", servertext.Line(name), path)
+	}
 	token := strings.TrimSpace(profile.Token)
 	if token == "" {
-		return Source{}, fmt.Errorf("profile %s in %s holds no Token; run maze auth login --org %s --profile %s", name, path, profile.Organization, name)
+		return Source{}, fmt.Errorf("profile %s in %s holds no Token; run maze auth login --org %s --profile %s", servertext.Line(name), path, servertext.Line(profile.Organization), servertext.Line(name))
+	}
+	foundProblems := problems(name, profile, lookup)
+	// Never return a saved Token to a caller targeting a different Package Client Domain.
+	for _, problem := range foundProblems {
+		if problem.Reason == ProblemOtherDomain {
+			token = ""
+			break
+		}
 	}
 	return Source{
 		Origin:       Origin{Kind: KindProfile, Name: name},
 		Token:        token,
 		Organization: profile.Organization,
-		Problems:     problems(name, profile, lookup),
+		Problems:     foundProblems,
 	}, nil
 }
 
 func serves(profile login.Profile, organization string) bool {
-	return profile.Organization != "" && strings.EqualFold(profile.Organization, strings.TrimSpace(organization))
+	return endpoint.ValidFeedSegment(profile.Organization) && strings.EqualFold(profile.Organization, strings.TrimSpace(organization))
 }
 
 func servesAny(profile login.Profile, organizations []string) bool {
@@ -249,7 +268,10 @@ func problems(name string, profile login.Profile, lookup Lookup) []*ProfileProbl
 		expired.Reason, expired.ExpiresAt = ProblemExpired, expiresAt
 		found = append(found, &expired)
 	}
-	saved, wanted := strings.TrimRight(profile.PackageClientURL, "/"), strings.TrimRight(lookup.PackageClientURL, "/")
+	saved, wanted := strings.TrimRight(strings.TrimSpace(profile.PackageClientURL), "/"), strings.TrimRight(strings.TrimSpace(lookup.PackageClientURL), "/")
+	if saved == "" && wanted != "" {
+		saved = strings.TrimRight(endpoint.DefaultPackageClientURL, "/")
+	}
 	if saved != "" && wanted != "" && !strings.EqualFold(saved, wanted) {
 		other := base
 		other.Reason, other.SavedDomain, other.PackageClientURL = ProblemOtherDomain, saved, wanted

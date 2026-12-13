@@ -8,12 +8,16 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
+
+	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
 const (
 	maxConfigFileBytes = 1 << 20
 	maxAncestorDepth   = 32
 	maxMatchingFiles   = 64
+	maxGitFileBytes    = 4096
 )
 
 // project is the directory being diagnosed and its ancestors up to the
@@ -42,11 +46,11 @@ func discoverProject(dir string) (*project, error) {
 	if !info.IsDir() {
 		return nil, &fs.PathError{Op: "doctor", Path: dir, Err: fs.ErrInvalid}
 	}
-	rootPath, found := repositoryRoot(absolute)
+	rootPath, found := repositoryRoot(absolute, info)
 	p := &project{dir: absolute}
 	if !found {
 		rootPath = absolute
-		p.notes = append(p.notes, NotChecked{Check: "repository_root", Reason: fmt.Sprintf("No .git marker above %s, so only that directory was read.", absolute)})
+		p.notes = append(p.notes, NotChecked{Check: "repository_root", Reason: fmt.Sprintf("No .git marker above %s, so only that directory was read.", servertext.Line(absolute))})
 	}
 	root, err := os.OpenRoot(rootPath)
 	if err != nil {
@@ -67,10 +71,13 @@ func discoverProject(dir string) (*project, error) {
 	return p, nil
 }
 
-func repositoryRoot(dir string) (string, bool) {
+func repositoryRoot(dir string, startInfo fs.FileInfo) (string, bool) {
 	current := dir
 	for depth := 0; depth < maxAncestorDepth; depth++ {
-		if _, err := os.Lstat(filepath.Join(current, ".git")); err == nil {
+		if current != dir && !trustedAncestorDir(startInfo, current) {
+			break
+		}
+		if validGitMarker(startInfo, filepath.Join(current, ".git")) {
 			return current, true
 		}
 		parent := filepath.Dir(current)
@@ -80,6 +87,50 @@ func repositoryRoot(dir string) (string, bool) {
 		current = parent
 	}
 	return "", false
+}
+
+func trustedAncestorDir(startInfo fs.FileInfo, ancestor string) bool {
+	info, err := os.Lstat(ancestor)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if !sameOwnerAndDevice(startInfo, info) {
+		return false
+	}
+	if isWorldWritable(info) {
+		return false
+	}
+	return true
+}
+
+func validGitMarker(startInfo fs.FileInfo, gitPath string) bool {
+	info, err := os.Lstat(gitPath)
+	if err != nil {
+		return false
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if !sameOwnerAndDevice(startInfo, info) {
+		return false
+	}
+	if info.IsDir() {
+		return true
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxGitFileBytes {
+		return false
+	}
+	file, err := os.Open(gitPath)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	content, err := io.ReadAll(io.LimitReader(file, maxGitFileBytes+1))
+	if err != nil || len(content) > maxGitFileBytes {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(content))
+	return strings.HasPrefix(trimmed, "gitdir:") && strings.TrimSpace(strings.TrimPrefix(trimmed, "gitdir:")) != ""
 }
 
 func (p *project) close() {
@@ -140,7 +191,7 @@ func (p *project) matching(dir string, match func(name string) bool) ([]projectF
 	}
 	sort.Strings(names)
 	if len(names) > maxMatchingFiles {
-		p.notes = append(p.notes, NotChecked{Check: "file_count", Reason: fmt.Sprintf("%s holds %d matching files; only the first %d were read.", dir, len(names), maxMatchingFiles)})
+		p.notes = append(p.notes, NotChecked{Check: "file_count", Reason: fmt.Sprintf("%s holds %d matching files; only the first %d were read.", servertext.Line(dir), len(names), maxMatchingFiles)})
 		names = names[:maxMatchingFiles]
 	}
 	files := make([]projectFile, 0, len(names))

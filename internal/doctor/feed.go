@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
 // packageClientDomain is the PackageMaze Package Client Domain a URL must be
@@ -66,9 +67,16 @@ func (d packageClientDomain) feedFromSlug(slug string) (Feed, bool) {
 }
 
 // declaration records one URL a client is pointed at, resolved against the
-// Package Client Domain, with credentials stripped before anything is kept.
+// Package Client Domain, with credentials stripped and untrusted config text
+// bounded and escaped before anything is kept.
 func (d packageClientDomain) declaration(source string, client string, protocol ArtifactProtocol, setting string, rawURL string) (Declaration, string) {
-	declaration := Declaration{Source: source, Client: client, Protocol: protocol, Setting: setting, URL: redactURL(rawURL)}
+	declaration := Declaration{
+		Source:   servertext.Line(source),
+		Client:   client,
+		Protocol: protocol,
+		Setting:  servertext.Line(setting),
+		URL:      servertext.Line(redactURL(rawURL)),
+	}
 	feed, rest, ok := d.feedFromURL(rawURL)
 	if !ok {
 		return declaration, ""
@@ -80,7 +88,7 @@ func (d packageClientDomain) declaration(source string, client string, protocol 
 func urlHost(raw string) string {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" {
-		return raw
+		return servertext.Line(redactURL(raw))
 	}
-	return parsed.Host
+	return servertext.Line(parsed.Host)
 }

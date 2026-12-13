@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/packagemaze/maze-cli/internal/endpoint"
@@ -89,10 +88,17 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 	if err != nil {
 		return ProbeResult{Outcome: ProbeUnexpected, Err: err}
 	}
+	probeSecrets := []string{request.Token}
 	if request.Protocol == ProtocolPyPI {
 		httpRequest.Header.Set("Accept", "application/vnd.pypi.simple.v1+html, text/html;q=0.9")
 		credentials := base64.StdEncoding.EncodeToString([]byte("__token__:" + request.Token))
 		httpRequest.Header.Set("Authorization", "Basic "+credentials)
+		if request.Token != "" {
+			probeSecrets = append(probeSecrets, credentials)
+			if rawCreds := base64.RawStdEncoding.EncodeToString([]byte("__token__:" + request.Token)); rawCreds != credentials {
+				probeSecrets = append(probeSecrets, rawCreds)
+			}
+		}
 	} else {
 		httpRequest.Header.Set("Accept", "application/json")
 		httpRequest.Header.Set("Authorization", "Bearer "+request.Token)
@@ -102,7 +108,7 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 
 	response, err := p.httpClient.Do(httpRequest)
 	if err != nil {
-		return ProbeResult{Outcome: ProbeUnreachable, Err: errors.New(redactText(err.Error(), request.Token))}
+		return ProbeResult{Outcome: ProbeUnreachable, Err: errors.New(servertext.Line(err.Error(), probeSecrets...))}
 	}
 	defer response.Body.Close()
 	result := ProbeResult{StatusCode: response.StatusCode}
@@ -115,12 +121,12 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 				Username string `json:"username"`
 			}
 			if json.NewDecoder(body).Decode(&payload) == nil {
-				result.Username = strings.TrimSpace(payload.Username)
+				result.Username = servertext.Line(payload.Username, probeSecrets...)
 			}
 		}
 	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
 		result.Outcome = ProbeTokenRejected
-		if reason := pausedReason(body, request.Token); reason != "" {
+		if reason := pausedReason(body, probeSecrets...); reason != "" {
 			result.Outcome = ProbeTokenPaused
 			result.Reason = reason
 		}
@@ -141,7 +147,7 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 // paused: a JSON body whose code is credential_paused and whose detail is a
 // non-empty string. Any other body, including one cut short by the read limit,
 // yields "".
-func pausedReason(body io.Reader, token string) string {
+func pausedReason(body io.Reader, secrets ...string) string {
 	var payload struct {
 		Code   string          `json:"code"`
 		Detail json.RawMessage `json:"detail"`
@@ -153,7 +159,7 @@ func pausedReason(body io.Reader, token string) string {
 	if json.Unmarshal(payload.Detail, &detail) != nil {
 		return ""
 	}
-	return servertext.Line(detail, token)
+	return servertext.Line(detail, secrets...)
 }
 
 // probeCheck turns one probe into the check a person or agent acts on. A
