@@ -172,3 +172,58 @@ func TestPublishApprovalReadsFromTheStatusResponseAndReachesJSONOutput(t *testin
 		t.Fatalf("artifact publish_approval = %#v", decoded.Artifacts[0].PublishApproval)
 	}
 }
+
+func TestPublishApprovalLinkRejectsNonHTTPSAndControlCharacters(t *testing.T) {
+	cases := []struct {
+		name     string
+		approval PublishApproval
+		want     string
+	}{
+		{
+			name:     "javascript run URL falls back to valid HTTPS approval URL",
+			approval: PublishApproval{RunURL: "javascript:alert(1)", ApprovalURL: testApprovalURL, State: PublishApprovalAwaiting},
+			want:     testApprovalURL,
+		},
+		{
+			name:     "http approval URL ignored",
+			approval: PublishApproval{ApprovalURL: "http://evil.example/approve", State: PublishApprovalAwaiting},
+			want:     "",
+		},
+		{
+			name:     "control characters rejected",
+			approval: PublishApproval{RunURL: "https://www.packagemaze.com/runs/1\x1b[31m\nfake", State: PublishApprovalAwaiting},
+			want:     "",
+		},
+		{
+			name:     "userinfo rejected",
+			approval: PublishApproval{RunURL: "https://user@www.packagemaze.com/runs/1", State: PublishApprovalAwaiting},
+			want:     "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.approval.link(); got != tc.want {
+				t.Fatalf("link() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	var stderr bytes.Buffer
+	err := reportPublishApproval(Result{
+		Artifacts: []ArtifactResult{{
+			Filename:        "pkg\x1b[31m\n.tgz",
+			PackageName:     "pkg\x1b[31m",
+			PackageVersion:  "1.0.0\n",
+			PublishApproval: &PublishApproval{RunURL: "javascript:alert(1)", State: PublishApprovalAwaiting},
+		}},
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("reportPublishApproval returned error: %v", err)
+	}
+	if strings.Contains(stderr.String(), "javascript:") {
+		t.Fatalf("unsafe approval URL printed: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "\x1b") || strings.Count(stderr.String(), "\n") != 1 {
+		t.Fatalf("unsanitized control characters in approval output: %q", stderr.String())
+	}
+}

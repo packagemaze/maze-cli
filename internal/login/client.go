@@ -16,7 +16,10 @@ import (
 	"github.com/packagemaze/maze-cli/internal/version"
 )
 
-const maxResponseBytes = 1024 * 1024
+const (
+	maxResponseBytes   = 1024 * 1024
+	defaultHTTPTimeout = 30 * time.Second
+)
 
 // errUnanswered is a request PackageMaze may or may not have handled: the connection failed,
 // or a 2xx answer could not be read.
@@ -144,13 +147,22 @@ func (c Client) post(ctx context.Context, child string, body any, out any, secre
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set(version.PackageMazeClientVersionHeader, version.PackageMazeClientVersion())
-	httpClient := c.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
+	baseClient := c.HTTPClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	httpClient := *baseClient
+	if httpClient.Timeout <= 0 {
+		httpClient.Timeout = defaultHTTPTimeout
+	}
+	// Never follow redirects: a redirect could replay collect_secret or token_secret
+	// to another host or over cleartext HTTP.
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return 0, requestFailed(ctx, err)
+		return 0, requestFailed(ctx, err, secrets...)
 	}
 	defer response.Body.Close()
 	content, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
@@ -158,23 +170,24 @@ func (c Client) post(ctx context.Context, child string, body any, out any, secre
 		return 0, refused(response, content, secrets...)
 	}
 	if readErr != nil {
-		return 0, fmt.Errorf("%w: read HTTP %d answer: %w", errUnanswered, response.StatusCode, readErr)
+		return 0, fmt.Errorf("%w: read HTTP %d answer: %s", errUnanswered, response.StatusCode, servertext.Line(readErr.Error(), secrets...))
 	}
 	if err := json.Unmarshal(content, out); err != nil {
-		return 0, fmt.Errorf("%w: HTTP %d answer was not valid JSON: %w", errUnanswered, response.StatusCode, err)
+		return 0, fmt.Errorf("%w: HTTP %d answer was not valid JSON: %s", errUnanswered, response.StatusCode, servertext.Line(err.Error(), secrets...))
 	}
 	return response.StatusCode, nil
 }
 
 // requestFailed keeps a certificate failure final: it will not fix itself and may mean interception.
-func requestFailed(ctx context.Context, err error) error {
+func requestFailed(ctx context.Context, err error, secrets ...string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	cleaned := servertext.Line(err.Error(), secrets...)
 	if httpretry.CertificateFailure(err) {
-		return fmt.Errorf("PackageMaze request failed: %w", err)
+		return fmt.Errorf("PackageMaze request failed: %s", cleaned)
 	}
-	return fmt.Errorf("%w: %w", errUnanswered, err)
+	return fmt.Errorf("%w: %s", errUnanswered, cleaned)
 }
 
 func refused(response *http.Response, content []byte, secrets ...string) error {
@@ -189,6 +202,9 @@ func refused(response *http.Response, content []byte, secrets ...string) error {
 		Recovery string `json:"recovery"`
 	}
 	_ = json.Unmarshal(payload.Detail, &detail)
+	detail.Code = servertext.Line(detail.Code, secrets...)
+	detail.Message = servertext.Line(detail.Message, secrets...)
+	detail.Recovery = servertext.Line(detail.Recovery, secrets...)
 	var sentence string
 	if payload.Code == "credential_paused" && json.Unmarshal(payload.Detail, &sentence) == nil {
 		// A paused Token is the one refusal whose detail is PackageMaze's own

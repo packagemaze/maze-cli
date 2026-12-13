@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -403,7 +405,8 @@ func publishCreateResponse(path string) publishcmd.CreatePublishSessionResponse 
 	var artifact publishcmd.PlannedArtifact
 	artifact.Artifact.Filename = filepath.Base(path)
 	artifact.Artifact.SizeBytes = int64(len("artifact bytes"))
-	artifact.Artifact.SHA256 = strings.Repeat("a", 64)
+	sum := sha256.Sum256([]byte("artifact bytes"))
+	artifact.Artifact.SHA256 = hex.EncodeToString(sum[:])
 	artifact.Artifact.ContentType = "application/octet-stream"
 	artifact.PublicationAttemptID = "attempt_cli"
 	artifact.Completion.Method = "POST"

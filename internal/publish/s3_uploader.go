@@ -5,30 +5,48 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+
+	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
-const maxConcurrentPartTransfers = 4
+const (
+	maxConcurrentPartTransfers = 4
+	defaultS3HTTPTimeout       = 5 * time.Minute
+)
 
 type S3MultipartUploader struct {
 	HTTPClient s3.HTTPClient
 }
 
 func NewS3MultipartUploader() *S3MultipartUploader {
-	return &S3MultipartUploader{}
+	return &S3MultipartUploader{
+		HTTPClient: &http.Client{
+			Timeout: defaultS3HTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
 }
 
 func (u *S3MultipartUploader) Upload(ctx context.Context, artifact PlannedArtifact, path string, options UploadOptions, progress io.Writer) (UploadResult, error) {
 	if err := validateS3UploadPlan(artifact); err != nil {
 		return UploadResult{}, err
+	}
+	httpClient := u.HTTPClient
+	if httpClient == nil {
+		httpClient = NewS3MultipartUploader().HTTPClient
 	}
 	client := s3.New(s3.Options{
 		BaseEndpoint: aws.String(artifact.Upload.Target.Endpoint),
@@ -37,7 +55,7 @@ func (u *S3MultipartUploader) Upload(ctx context.Context, artifact PlannedArtifa
 			artifact.Upload.Target.Credentials.SecretAccessKey,
 			artifact.Upload.Target.Credentials.SessionToken,
 		),
-		HTTPClient:   u.HTTPClient,
+		HTTPClient:   httpClient,
 		Region:       firstNonEmpty(artifact.Upload.Target.Region, "auto"),
 		UsePathStyle: true,
 	})
@@ -91,7 +109,12 @@ func listUploadedParts(ctx context.Context, client *s3.Client, artifact PlannedA
 	seen := make(map[int32]struct{}, expectedPartCount)
 	seenMarkers := make(map[string]struct{})
 	var marker *string
+	pages := 0
 	for {
+		pages++
+		if pages > max(expectedPartCount, 1) {
+			return nil, fmt.Errorf("Artifact transfer progress was invalid")
+		}
 		page, err := client.ListParts(ctx, &s3.ListPartsInput{
 			Bucket:           aws.String(artifact.Upload.Target.Bucket),
 			Key:              aws.String(artifact.Upload.Target.ObjectKey),
@@ -124,6 +147,9 @@ func listUploadedParts(ctx context.Context, client *s3.Client, artifact PlannedA
 		if !aws.ToBool(page.IsTruncated) {
 			break
 		}
+		if len(page.Parts) == 0 {
+			return nil, fmt.Errorf("Artifact transfer progress was invalid")
+		}
 		if page.NextPartNumberMarker == nil || strings.TrimSpace(*page.NextPartNumberMarker) == "" {
 			return nil, fmt.Errorf("Artifact transfer progress was invalid")
 		}
@@ -145,21 +171,21 @@ func uploadParts(ctx context.Context, client *s3.Client, artifact PlannedArtifac
 	defer file.Close()
 
 	partCount := artifactPartCount(artifact)
+	if partCount <= 0 {
+		return nil, fmt.Errorf("upload artifact was empty")
+	}
 	completed := make([]types.CompletedPart, partCount)
-	missing := make([]int, 0, partCount-len(uploaded))
+	missing := make([]int, 0, max(partCount-len(uploaded), 0))
 	for partIndex := 0; partIndex < partCount; partIndex++ {
 		partNumber := int32(partIndex + 1)
 		if existing, ok := uploaded[partNumber]; ok {
 			completed[partIndex] = existing
 			if progress != nil {
-				_, _ = fmt.Fprintf(progress, "Reused transferred part %d of %s\n", partNumber, artifact.Artifact.Filename)
+				_, _ = fmt.Fprintf(progress, "Reused transferred part %d of %s\n", partNumber, servertext.Line(artifact.Artifact.Filename))
 			}
 			continue
 		}
 		missing = append(missing, partIndex)
-	}
-	if partCount == 0 {
-		return nil, fmt.Errorf("upload artifact was empty")
 	}
 	if err := uploadMissingParts(ctx, client, artifact, file, uploadID, missing, completed, progress); err != nil {
 		return nil, err
@@ -227,8 +253,9 @@ func uploadMissingParts(ctx context.Context, client *s3.Client, artifact Planned
 		}
 	}
 	if progress != nil {
+		safeName := servertext.Line(artifact.Artifact.Filename)
 		for _, partIndex := range missing {
-			_, _ = fmt.Fprintf(progress, "Uploaded part %d of %s\n", partIndex+1, artifact.Artifact.Filename)
+			_, _ = fmt.Fprintf(progress, "Uploaded part %d of %s\n", partIndex+1, safeName)
 		}
 	}
 	return nil
@@ -247,7 +274,12 @@ func uploadOnePart(ctx context.Context, client *s3.Client, artifact PlannedArtif
 		UploadId:      aws.String(uploadID),
 	})
 	if err != nil {
-		return types.CompletedPart{}, fmt.Errorf("transfer Artifact part %d: %w", partNumber, err)
+		if ctx.Err() != nil {
+			return types.CompletedPart{}, ctx.Err()
+		}
+		creds := artifact.Upload.Target.Credentials
+		cleaned := servertext.Line(err.Error(), creds.AccessKeyID, creds.SecretAccessKey, creds.SessionToken)
+		return types.CompletedPart{}, fmt.Errorf("transfer Artifact part %d: %s", partNumber, cleaned)
 	}
 	if output.ETag == nil || strings.TrimSpace(*output.ETag) == "" {
 		return types.CompletedPart{}, fmt.Errorf("transfer Artifact part %d returned an invalid receipt", partNumber)
@@ -259,10 +291,14 @@ func uploadOnePart(ctx context.Context, client *s3.Client, artifact PlannedArtif
 }
 
 func artifactPartCount(artifact PlannedArtifact) int {
-	if artifact.Artifact.SizeBytes <= 0 {
+	if artifact.Artifact.SizeBytes <= 0 || artifact.Upload.PartSizeBytes <= 0 {
 		return 0
 	}
-	return int((artifact.Artifact.SizeBytes + artifact.Upload.PartSizeBytes - 1) / artifact.Upload.PartSizeBytes)
+	count := (artifact.Artifact.SizeBytes-1)/artifact.Upload.PartSizeBytes + 1
+	if count > maxMultipartParts {
+		return 0
+	}
+	return int(count)
 }
 
 func artifactPartSize(artifact PlannedArtifact, partNumber int) int64 {

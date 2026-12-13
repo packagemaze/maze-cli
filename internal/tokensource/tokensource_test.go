@@ -1,7 +1,10 @@
 package tokensource
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -200,11 +203,25 @@ func TestResolveWithholdsTokenOnOtherDomainAndBindsLegacyEmptyPackageClientURL(t
 
 	badOrg := saved("acme")
 	badOrg.Organization = "evil\x1b[31m\n## Fake"
+	badDir := t.TempDir()
+	badPath := login.CredentialsPath(badDir)
+	if err := os.MkdirAll(filepath.Dir(badPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"profiles": map[string]login.Profile{"bad": badOrg},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	_, err = Resolve(Lookup{
 		Env:              env(nil),
 		TokenEnv:         "MAZE_TOKEN",
 		Profile:          "bad",
-		ConfigDir:        savedProfiles(t, map[string]login.Profile{"bad": badOrg}),
+		ConfigDir:        func() (string, error) { return badDir, nil },
 		PackageClientURL: packageClientURL,
 		Now:              func() time.Time { return now },
 	}, "acme")

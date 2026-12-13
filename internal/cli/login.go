@@ -9,6 +9,7 @@ import (
 	"github.com/packagemaze/maze-cli/internal/auth"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
 	"github.com/packagemaze/maze-cli/internal/login"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
 func newLoginCommand(deps auth.Dependencies, loginDeps login.Dependencies) *cobra.Command {
@@ -48,7 +49,7 @@ func newLoginCommand(deps auth.Dependencies, loginDeps login.Dependencies) *cobr
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Token for Organization %s saved to profile %s and verified.\n", organizationLabel(result.Organization), result.Profile)
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Token for Organization %s saved to profile %s and verified.\n", organizationLabel(result.Organization), servertext.Line(result.Profile))
 			return err
 		},
 	}
@@ -68,10 +69,12 @@ func newLoginCommand(deps auth.Dependencies, loginDeps login.Dependencies) *cobr
 }
 
 func organizationLabel(organization login.Organization) string {
-	if organization.Name == "" || organization.Name == organization.Slug {
-		return organization.Slug
+	name := servertext.Line(organization.Name)
+	slug := servertext.Line(organization.Slug)
+	if name == "" || name == slug {
+		return slug
 	}
-	return fmt.Sprintf("%s (%s)", organization.Name, organization.Slug)
+	return fmt.Sprintf("%s (%s)", name, slug)
 }
 
 func firstSet(values ...string) string {

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+
+	"github.com/packagemaze/maze-cli/internal/endpoint"
 )
 
 var profileNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -37,6 +39,12 @@ func ValidProfileName(name string) bool {
 
 // SaveProfile replaces one profile and keeps the others, writing the file atomically with mode 0600.
 func SaveProfile(path string, name string, profile Profile) error {
+	if !ValidProfileName(name) {
+		return errors.New("profile name must be 1-64 letters, numbers, dots, underscores or hyphens")
+	}
+	if !endpoint.ValidFeedSegment(profile.Organization) {
+		return errors.New("profile Organization must be a valid Organization slug")
+	}
 	profiles, err := LoadProfiles(path)
 	if err != nil {
 		return err
