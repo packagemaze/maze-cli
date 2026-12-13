@@ -7,6 +7,19 @@ set -euo pipefail
 : "${RELEASE_TAG:?RELEASE_TAG is required}"
 : "${VERSION:?VERSION is required}"
 
+if [[ "$RELEASE_COMMIT" == *$'\n'* || "$RELEASE_COMMIT" == *$'\r'* || ! "$RELEASE_COMMIT" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+  printf 'maze CLI release commit must be a 7-64 character hexadecimal commit SHA.\n' >&2
+  exit 1
+fi
+if [[ "$RELEASE_TAG" == *$'\n'* || "$RELEASE_TAG" == *$'\r'* || ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  printf 'maze CLI release tags must use v* (vMAJOR.MINOR.PATCH with optional -prerelease).\n' >&2
+  exit 1
+fi
+if [[ "$VERSION" != "${RELEASE_TAG#v}" ]]; then
+  printf 'maze CLI release version mismatch.\n' >&2
+  exit 1
+fi
+
 dist_dir="${DIST_DIR:-dist}"
 asset_paths=()
 shopt -s nullglob
@@ -71,32 +84,32 @@ fi
 
 is_draft="$(jq -r '.isDraft' "$release_json")"
 is_immutable="$(jq -r '.isImmutable' "$release_json")"
+published_tag="$(jq -r '.tagName // empty' "$release_json")"
+release_target="$(jq -r '.targetCommitish // empty' "$release_json")"
+
+release_kind="release"
+if [[ "$is_immutable" == "true" ]]; then
+  release_kind="immutable release"
+elif [[ "$is_draft" == "true" ]]; then
+  release_kind="draft release"
+fi
+
+if [[ "$published_tag" != "$RELEASE_TAG" ]]; then
+  printf '%s tag mismatch: expected %s, found %s\n' \
+    "$release_kind" "$RELEASE_TAG" "${published_tag:-<missing>}" >&2
+  exit 1
+fi
+if [[ "$release_target" != "$RELEASE_COMMIT" ]]; then
+  printf '%s target mismatch for %s: expected %s, found %s\n' \
+    "$release_kind" "$RELEASE_TAG" "$RELEASE_COMMIT" "${release_target:-<missing>}" >&2
+  exit 1
+fi
 
 if [[ "$is_draft" == "true" ]]; then
   gh release upload "$RELEASE_TAG" "${asset_paths[@]}" \
     --clobber \
     --repo "$RELEASE_REPOSITORY"
   exit 0
-fi
-
-if [[ "$is_immutable" != "true" ]]; then
-  gh release upload "$RELEASE_TAG" "${asset_paths[@]}" \
-    --clobber \
-    --repo "$RELEASE_REPOSITORY"
-  exit 0
-fi
-
-published_tag="$(jq -r '.tagName // empty' "$release_json")"
-release_target="$(jq -r '.targetCommitish // empty' "$release_json")"
-if [[ "$published_tag" != "$RELEASE_TAG" ]]; then
-  printf 'immutable release tag mismatch: expected %s, found %s\n' \
-    "$RELEASE_TAG" "${published_tag:-<missing>}" >&2
-  exit 1
-fi
-if [[ "$release_target" != "$RELEASE_COMMIT" ]]; then
-  printf 'immutable release target mismatch for %s: expected %s, found %s\n' \
-    "$RELEASE_TAG" "$RELEASE_COMMIT" "${release_target:-<missing>}" >&2
-  exit 1
 fi
 
 if ! tag_target="$(gh api \
@@ -107,9 +120,16 @@ if ! tag_target="$(gh api \
   exit 1
 fi
 if [[ "$tag_target" != "$RELEASE_COMMIT" ]]; then
-  printf 'immutable release tag target mismatch for %s: expected %s, found %s\n' \
-    "$RELEASE_TAG" "$RELEASE_COMMIT" "${tag_target:-<missing>}" >&2
+  printf '%s tag target mismatch for %s: expected %s, found %s\n' \
+    "$release_kind" "$RELEASE_TAG" "$RELEASE_COMMIT" "${tag_target:-<missing>}" >&2
   exit 1
+fi
+
+if [[ "$is_immutable" != "true" ]]; then
+  gh release upload "$RELEASE_TAG" "${asset_paths[@]}" \
+    --clobber \
+    --repo "$RELEASE_REPOSITORY"
+  exit 0
 fi
 
 for path in "${asset_paths[@]}"; do

@@ -34,7 +34,7 @@ func WriteText(w io.Writer, token Token, now time.Time) error {
 		out.WriteString("Other claims:\n")
 	}
 	for _, name := range names {
-		fmt.Fprintf(&out, "  %s  %s\n", escapeControl(name), DisplayValue(token.Claims[name]))
+		fmt.Fprintf(&out, "  - %s  %s\n", escapeControl(name), DisplayValue(token.Claims[name]))
 	}
 	_, err := io.WriteString(w, out.String())
 	return err
@@ -136,7 +136,7 @@ func escapeControl(value string) string {
 			out.WriteString(`\r`)
 		case r == '\t':
 			out.WriteString(`\t`)
-		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+		case unicode.IsControl(r), unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
 			writeEscapedRune(&out, r)
 		default:
 			out.WriteRune(r)

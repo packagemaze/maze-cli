@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/packagemaze/maze-cli/internal/httpretry"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/version"
 )
 
@@ -91,17 +92,17 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string {
-	detail := strings.TrimSpace(e.Detail)
+	detail := servertext.Line(e.Detail)
 	if detail == "" {
 		detail = http.StatusText(e.StatusCode)
 	}
 	code := ""
-	if strings.TrimSpace(e.Code) != "" {
-		code = fmt.Sprintf("\nError code:\n  %s", strings.TrimSpace(e.Code))
+	if safeCode := servertext.Line(e.Code); safeCode != "" {
+		code = fmt.Sprintf("\nError code:\n  %s", safeCode)
 	}
 	recovery := ""
-	if strings.TrimSpace(e.Recovery) != "" {
-		recovery = fmt.Sprintf("\nPackageMaze suggests:\n  %s", strings.TrimSpace(e.Recovery))
+	if safeRecovery := servertext.Line(e.Recovery); safeRecovery != "" {
+		recovery = fmt.Sprintf("\nPackageMaze suggests:\n  %s", safeRecovery)
 	}
 	if e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden {
 		provider := strings.TrimSpace(e.Provider)
@@ -117,7 +118,7 @@ Purpose:
   %s
 The backend said:
   %s%s%s`, e.Feed, provider, e.Purpose, detail, code, recovery)
-		if detailsURL, ok := httpsURL(e.DetailsURL); ok {
+		if detailsURL, ok := trustedDetailsURL(e.DetailsURL, e.Endpoint); ok {
 			return refusal + "\n" + refusalDetails(detailsURL, e.SignInID)
 		}
 		return refusal + `
@@ -135,39 +136,36 @@ Check:
 // refusalDetails replaces the guessed checklist when PackageMaze names a
 // members-only page that holds the real reason for the refusal.
 func refusalDetails(detailsURL string, signInID string) string {
-	lines := "Details (sign in to PackageMaze): " + escapeControl(detailsURL)
-	if signInID = strings.TrimSpace(signInID); signInID != "" {
-		lines += "\nSign-in id: " + escapeControl(signInID)
+	lines := "Details (sign in to PackageMaze): " + servertext.Line(detailsURL)
+	if safeSignInID := servertext.Line(signInID); safeSignInID != "" {
+		lines += "\nSign-in id: " + safeSignInID
 	}
 	return lines
 }
 
-func httpsURL(value string) (string, bool) {
+func trustedDetailsURL(value string, endpoint string) (string, bool) {
 	value = strings.TrimSpace(value)
 	parsed, err := url.Parse(value)
-	if err != nil || !parsed.IsAbs() || parsed.Scheme != "https" || parsed.Host == "" {
+	if err != nil || !parsed.IsAbs() || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return "", false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if !trustedPackageMazeHost(host, endpoint) {
 		return "", false
 	}
 	return value, true
 }
 
-func escapeControl(value string) string {
-	var out strings.Builder
-	for _, r := range value {
-		switch {
-		case r == '\n':
-			out.WriteString(`\n`)
-		case r == '\r':
-			out.WriteString(`\r`)
-		case r == '\t':
-			out.WriteString(`\t`)
-		case unicode.IsControl(r):
-			fmt.Fprintf(&out, `\u%04x`, r)
-		default:
-			out.WriteRune(r)
-		}
+func trustedPackageMazeHost(host string, endpoint string) bool {
+	if host == "packagemaze.com" || strings.HasSuffix(host, ".packagemaze.com") {
+		return true
 	}
-	return out.String()
+	parsedEndpoint, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || parsedEndpoint.Hostname() == "" {
+		return false
+	}
+	endpointHost := strings.ToLower(strings.TrimSuffix(parsedEndpoint.Hostname(), "."))
+	return host == endpointHost
 }
 
 type MalformedResponseError struct {
@@ -191,7 +189,11 @@ func NewClient(apiURL string, httpClient *http.Client) *Client {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	return &Client{apiURL: strings.TrimRight(apiURL, "/"), httpClient: httpClient}
+	cloned := *httpClient
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &Client{apiURL: strings.TrimRight(apiURL, "/"), httpClient: &cloned}
 }
 
 func (c *Client) ExchangeCI(ctx context.Context, request CITokenRequest) (CITokenResponse, error) {
@@ -213,7 +215,7 @@ func (c *Client) ExchangeCI(ctx context.Context, request CITokenRequest) (CIToke
 
 	response, err := c.httpClient.Do(httpRequest)
 	if err != nil {
-		return CITokenResponse{}, requestFailed(ctx, err)
+		return CITokenResponse{}, requestFailed(ctx, err, request.OIDCToken, request.RetrySecret)
 	}
 	defer response.Body.Close()
 
@@ -238,8 +240,9 @@ func (c *Client) ExchangeCI(ctx context.Context, request CITokenRequest) (CIToke
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1024*1024)).Decode(&payload); err != nil {
 		return CITokenResponse{}, &MalformedResponseError{Endpoint: endpoint, Err: err}
 	}
-	if strings.TrimSpace(payload.Token) == "" {
-		return CITokenResponse{}, &MalformedResponseError{Endpoint: endpoint, Err: errors.New("missing token")}
+	payload.Token = strings.TrimSpace(payload.Token)
+	if payload.Token == "" || hasUnsafeResponseRune(payload.Token) {
+		return CITokenResponse{}, &MalformedResponseError{Endpoint: endpoint, Err: errors.New("missing or invalid token")}
 	}
 	expiresAt, err := time.Parse(time.RFC3339, payload.ExpiresAt)
 	if err != nil {
@@ -250,6 +253,9 @@ func (c *Client) ExchangeCI(ctx context.Context, request CITokenRequest) (CIToke
 	}
 	if payload.Feed == "" {
 		payload.Feed = request.Feed
+	}
+	if err := validateResponseFields(payload.TokenType, payload.Feed, payload.FeedBaseURL, payload.BuildURL, payload.ArtifactProtocol, payload.Scopes, payload.Feeds); err != nil {
+		return CITokenResponse{}, &MalformedResponseError{Endpoint: endpoint, Err: err}
 	}
 	exchangePurpose := strings.TrimSpace(payload.ExchangePurpose)
 	if !validCIExchangePurpose(exchangePurpose) {
@@ -276,28 +282,116 @@ func (c *Client) ExchangeCI(ctx context.Context, request CITokenRequest) (CIToke
 	}, nil
 }
 
+func validateResponseFields(tokenType, feed, feedBaseURL, buildURL, artifactProtocol string, scopes []string, feeds json.RawMessage) error {
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"token_type", tokenType},
+		{"feed", feed},
+		{"feed_base_url", feedBaseURL},
+		{"build_url", buildURL},
+		{"artifact_protocol", artifactProtocol},
+	} {
+		if hasUnsafeResponseRune(field.value) {
+			return fmt.Errorf("invalid %s", field.name)
+		}
+	}
+	for _, scope := range scopes {
+		if hasUnsafeResponseRune(scope) {
+			return errors.New("invalid scope")
+		}
+	}
+	if len(bytes.TrimSpace(feeds)) > 0 {
+		var decoded any
+		if err := json.Unmarshal(feeds, &decoded); err != nil {
+			return errors.New("invalid feeds")
+		}
+		if hasUnsafeJSONValue(decoded) {
+			return errors.New("invalid feeds")
+		}
+	}
+	return nil
+}
+
+func hasUnsafeJSONValue(value any) bool {
+	switch typed := value.(type) {
+	case string:
+		return hasUnsafeResponseRune(typed)
+	case []any:
+		for _, item := range typed {
+			if hasUnsafeJSONValue(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range typed {
+			if hasUnsafeResponseRune(key) || hasUnsafeJSONValue(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasUnsafeResponseRune(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return true
+		}
+	}
+	return false
+}
+
+type safeTransportError struct {
+	message    string
+	unanswered bool
+	ctxErr     error
+}
+
+func (e *safeTransportError) Error() string {
+	return e.message
+}
+
+func (e *safeTransportError) Is(target error) bool {
+	if e.unanswered && target == ErrUnanswered {
+		return true
+	}
+	return e.ctxErr != nil && errors.Is(e.ctxErr, target)
+}
+
 // requestFailed marks a request that failed in transit as unanswered, unless
 // it was cancelled or the server's certificate was refused.
-func requestFailed(ctx context.Context, err error) error {
-	if ctx.Err() != nil || httpretry.CertificateFailure(err) {
-		return fmt.Errorf("PackageMaze token exchange request failed: %w", err)
+func requestFailed(ctx context.Context, err error, secrets ...string) error {
+	safeDetail := servertext.Line(err.Error(), secrets...)
+	if safeDetail == "" {
+		safeDetail = "transport error"
 	}
-	return fmt.Errorf("%w: %w", ErrUnanswered, err)
+	if ctx.Err() != nil || httpretry.CertificateFailure(err) {
+		return &safeTransportError{
+			message: "PackageMaze token exchange request failed: " + safeDetail,
+			ctxErr:  ctx.Err(),
+		}
+	}
+	return &safeTransportError{
+		message:    ErrUnanswered.Error() + ": " + safeDetail,
+		unanswered: true,
+	}
 }
 
 func statusError(response *http.Response, endpoint string, request CITokenRequest) *StatusError {
 	detail := responseDetail(response.Body)
-	redact := func(value string) string {
-		return redactSecrets(value, request.OIDCToken, request.RetrySecret)
+	sanitize := func(value string) string {
+		return servertext.Line(value, request.OIDCToken, request.RetrySecret)
 	}
 	return &StatusError{
 		StatusCode: response.StatusCode,
 		Endpoint:   endpoint,
-		Detail:     redact(detail.Message),
-		Code:       redact(detail.Code),
-		Recovery:   redact(detail.Recovery),
-		SignInID:   redact(detail.SignInID),
-		DetailsURL: redact(detail.DetailsURL),
+		Detail:     sanitize(detail.Message),
+		Code:       sanitize(detail.Code),
+		Recovery:   sanitize(detail.Recovery),
+		SignInID:   sanitize(detail.SignInID),
+		DetailsURL: redactSecrets(detail.DetailsURL, request.OIDCToken, request.RetrySecret),
 		Provider:   request.Provider,
 		Feed:       request.Feed + strings.Join(request.Feeds, ", "),
 		Purpose:    request.Purpose,

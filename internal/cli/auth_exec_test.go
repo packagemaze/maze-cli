@@ -324,3 +324,54 @@ func TestAuthExecStopsParsingFlagsAtTheCommand(t *testing.T) {
 		t.Fatalf("args = %v", h.child.spec.Args)
 	}
 }
+
+func TestAuthExecStripsIdentityTokenEnvVarsFromChild(t *testing.T) {
+	h := newExecHarness(t, execOneFeedResponse)
+	deps := h.dependencies()
+	deps.Environ = func() []string {
+		return []string{
+			"PATH=/bin",
+			"MAZE_OIDC_TOKEN=oidc-secret-1",
+			"MAZE_IDENTITY_TOKEN=oidc-secret-2",
+			"PACKAGEMAZE_OIDC_TOKEN=oidc-secret-3",
+			"CUSTOM_ID_TOKEN=oidc-secret-4",
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		content, _ := io.ReadAll(request.Body)
+		h.exchange = string(content)
+		_, _ = io.WriteString(writer, h.response)
+	}))
+	defer server.Close()
+	authDeps := auth.Dependencies{
+		Env:        mapLookup(map[string]string{"CUSTOM_ID_TOKEN": "oidc-secret-4"}),
+		HTTPClient: server.Client(),
+		Now:        h.clock.Now,
+		Sleep:      h.clock.Sleep,
+	}
+	root := &cobra.Command{Use: "maze", SilenceUsage: true, SilenceErrors: true}
+	authCommand := &cobra.Command{Use: "auth"}
+	authCommand.AddCommand(newAuthExecCommand(authDeps, deps))
+	root.AddCommand(authCommand)
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{
+		"auth", "exec",
+		"--api-url", server.URL,
+		"--allow-insecure-localhost",
+		"--identity-token-env", "CUSTOM_ID_TOKEN",
+		"--feed", "acme/npm",
+		"--purpose", "install",
+		"--", "npm", "ci",
+	})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("command returned error: %v\nstderr: %s", err, stderr.String())
+	}
+	for _, secretVar := range []string{"MAZE_OIDC_TOKEN", "MAZE_IDENTITY_TOKEN", "PACKAGEMAZE_OIDC_TOKEN", "CUSTOM_ID_TOKEN"} {
+		if _, leaked := h.child.env[secretVar]; leaked {
+			t.Fatalf("child inherited identity token env var %s", secretVar)
+		}
+	}
+	h.assertWorkspaceRemoved()
+}

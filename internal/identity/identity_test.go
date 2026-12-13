@@ -79,6 +79,7 @@ func TestDisplayValue(t *testing.T) {
 		{name: "carriage return and tab escaped", claims: `{"v":"a\rb\tc"}`, want: `a\rb\tc`},
 		{name: "bidirectional override escaped", claims: `{"v":"main\u202egnp.exe"}`, want: `main\u202egnp.exe`},
 		{name: "invisible formatting outside the BMP escaped", claims: `{"v":"a\udb40\udc01b"}`, want: `a\udb40\udc01b`},
+		{name: "unicode line and paragraph separators escaped", claims: `{"v":"a\u2028b\u2029c"}`, want: `a\u2028b\u2029c`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -111,11 +112,11 @@ func TestWriteText(t *testing.T) {
 				"Algorithm: RS256\n" +
 				"Key id:    key-1\n" +
 				"Other claims:\n" +
-				"  attempt  2\n" +
-				"  ctx  {\"ref\":\"main\"}\n" +
-				"  https://ci.example.com/claims/repository  acme/app\n" +
-				"  protected  false\n" +
-				"  sub  job:42\n",
+				"  - attempt  2\n" +
+				"  - ctx  {\"ref\":\"main\"}\n" +
+				"  - https://ci.example.com/claims/repository  acme/app\n" +
+				"  - protected  false\n" +
+				"  - sub  job:42\n",
 		},
 		{
 			name:   "missing summary fields and audience list",
@@ -139,7 +140,20 @@ func TestWriteText(t *testing.T) {
 				"Algorithm: RS256\\u001b[2J\n" +
 				"Key id:    k\n" +
 				"Other claims:\n" +
-				"  ref\\nsub  x\\r\\u001b]0;title\\u0007\n",
+				"  - ref\\nsub  x\\r\\u001b]0;title\\u0007\n",
+		},
+		{
+			name:   "workflow command claim name cannot start at line indentation",
+			header: `{"alg":"RS256","kid":"k"}`,
+			claims: `{"::stop-commands::end":"v"}`,
+			want: unverifiedNote + "\n" +
+				"Issuer:    (not set)\n" +
+				"Audience:  (not set)\n" +
+				"Expires:   (not set)\n" +
+				"Algorithm: RS256\n" +
+				"Key id:    k\n" +
+				"Other claims:\n" +
+				"  - ::stop-commands::end  v\n",
 		},
 		{
 			name:   "non-integer expiry printed as is",

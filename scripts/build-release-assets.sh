@@ -4,11 +4,16 @@ set -euo pipefail
 
 : "${RELEASE_COMMIT:?RELEASE_COMMIT is required}"
 
+if [[ "$RELEASE_COMMIT" == *$'\n'* || "$RELEASE_COMMIT" == *$'\r'* || ! "$RELEASE_COMMIT" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+  printf 'maze CLI release commit must be a 7-64 character hexadecimal commit SHA.\n' >&2
+  exit 1
+fi
+
 release_tag="${RELEASE_TAG:-v0.0.0-dev}"
-case "$release_tag" in
-  v*) ;;
-  *) printf 'maze CLI release tags must use v*: %s\n' "$release_tag" >&2; exit 1 ;;
-esac
+if [[ "$release_tag" == *$'\n'* || "$release_tag" == *$'\r'* || ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  printf 'maze CLI release tags must use v* (vMAJOR.MINOR.PATCH with optional -prerelease).\n' >&2
+  exit 1
+fi
 version="${release_tag#v}"
 
 dist_dir="${DIST_DIR:-dist}"

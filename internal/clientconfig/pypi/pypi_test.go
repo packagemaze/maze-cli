@@ -9,7 +9,7 @@ import (
 
 func feed(t *testing.T, reference string) clientconfig.Feed {
 	t.Helper()
-	result, err := clientconfig.NewFeed(reference, "pypi", "https://pkg.packagemaze.com/"+reference)
+	result, err := clientconfig.NewFeed(reference, "pypi", "https://pkg.packagemaze.com/"+reference, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,7 @@ func feeds(t *testing.T, baseURLs ...string) []clientconfig.Feed {
 	t.Helper()
 	var result []clientconfig.Feed
 	for _, baseURL := range baseURLs {
-		feed, err := clientconfig.NewFeed("acme/feed", "npm", baseURL)
+		feed, err := clientconfig.NewFeed("acme/feed", "npm", baseURL, strings.HasPrefix(baseURL, "http://127.0.0.1"))
 		if err != nil {
 			t.Fatal(err)
 		}

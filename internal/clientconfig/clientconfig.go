@@ -8,8 +8,11 @@ package clientconfig
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // TokenEnv carries the PackageMaze Token to the command. Client files
@@ -24,16 +27,71 @@ type Feed struct {
 	BaseURL *url.URL
 }
 
-// NewFeed reads a Feed as PackageMaze's exchange answer names it.
-func NewFeed(reference string, artifactProtocol string, baseURL string) (Feed, error) {
-	parsed, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" ||
-		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return Feed{}, fmt.Errorf("PackageMaze did not return a usable Feed URL for Feed %s", reference)
+// NewFeed reads a Feed as PackageMaze's exchange answer names it. Plain http://
+// is accepted only for loopback hosts when allowInsecureLocalhost is true.
+func NewFeed(reference string, artifactProtocol string, baseURL string, allowInsecureLocalhost bool) (Feed, error) {
+	safeRef := sanitizeLine(reference)
+	rawURL := strings.TrimSpace(baseURL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		hasUnsafeRune(rawURL) {
+		return Feed{}, fmt.Errorf("PackageMaze did not return a usable Feed URL for Feed %s", safeRef)
+	}
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && allowInsecureLocalhost && isLoopbackHost(parsed.Hostname())) {
+		return Feed{}, fmt.Errorf("PackageMaze did not return a usable HTTPS Feed URL for Feed %s", safeRef)
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	parsed.RawPath = ""
-	return Feed{Reference: reference, ArtifactProtocol: strings.TrimSpace(artifactProtocol), BaseURL: parsed}, nil
+	return Feed{
+		Reference:        safeRef,
+		ArtifactProtocol: sanitizeLine(artifactProtocol),
+		BaseURL:          parsed,
+	}, nil
+}
+
+func isLoopbackHost(host string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(host))
+	if normalized == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(normalized)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hasUnsafeRune(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeLine(value string) string {
+	value = strings.TrimSpace(value)
+	var out strings.Builder
+	for index, r := range value {
+		switch {
+		case r == utf8.RuneError && !strings.HasPrefix(value[index:], "\uFFFD"):
+			fmt.Fprintf(&out, `\x%02x`, value[index])
+		case r == '\n':
+			out.WriteString(`\n`)
+		case r == '\r':
+			out.WriteString(`\r`)
+		case r == '\t':
+			out.WriteString(`\t`)
+		case unicode.IsControl(r), unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
+			if r <= 0xFFFF {
+				fmt.Fprintf(&out, `\u%04x`, r)
+			} else {
+				fmt.Fprintf(&out, `\U%08x`, r)
+			}
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }
 
 // Var is one environment variable to set for the command.
@@ -97,7 +155,7 @@ func groupByProtocol(feeds []Feed, registry Registry) ([]string, map[string][]Fe
 	grouped := map[string][]Feed{}
 	for _, feed := range feeds {
 		if registry[feed.ArtifactProtocol] == nil {
-			return nil, nil, fmt.Errorf("Feed %s uses Artifact Protocol %q, which maze auth exec cannot configure", feed.Reference, feed.ArtifactProtocol)
+			return nil, nil, fmt.Errorf("Feed %s uses Artifact Protocol %q, which maze auth exec cannot configure", sanitizeLine(feed.Reference), sanitizeLine(feed.ArtifactProtocol))
 		}
 		if grouped[feed.ArtifactProtocol] == nil {
 			protocols = append(protocols, feed.ArtifactProtocol)

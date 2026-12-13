@@ -85,6 +85,7 @@ func TestPublishReleaseContinuesMutablePublication(t *testing.T) {
 			TagName:         "v0.0.5",
 			Assets:          expectedAssets(),
 		},
+		tagSHA: candidateSHA,
 	})
 	if result.err != nil {
 		t.Fatalf("publish release: %v\n%s", result.err, result.output)
@@ -92,6 +93,62 @@ func TestPublishReleaseContinuesMutablePublication(t *testing.T) {
 	if !strings.Contains(result.log, "release upload v0.0.5") ||
 		!strings.Contains(result.log, "--clobber") {
 		t.Fatalf("gh calls = %q", result.log)
+	}
+}
+
+func TestPublishReleaseDraftAndMutableRerunsFailClosedOnTargetOrTagMismatch(t *testing.T) {
+	tests := []struct {
+		name    string
+		release releaseView
+		tagSHA  string
+		wantErr string
+	}{
+		{
+			name: "draft target mismatch",
+			release: releaseView{
+				IsDraft:         true,
+				TargetCommitish: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				TagName:         "v0.0.5",
+				Assets:          expectedAssets(),
+			},
+			wantErr: "release target mismatch",
+		},
+		{
+			name: "mutable target mismatch",
+			release: releaseView{
+				TargetCommitish: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				TagName:         "v0.0.5",
+				Assets:          expectedAssets(),
+			},
+			tagSHA:  candidateSHA,
+			wantErr: "release target mismatch",
+		},
+		{
+			name: "mutable tag target mismatch",
+			release: releaseView{
+				TargetCommitish: candidateSHA,
+				TagName:         "v0.0.5",
+				Assets:          expectedAssets(),
+			},
+			tagSHA:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			wantErr: "release tag target mismatch",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			result := runPublishRelease(t, runOptions{
+				releaseExists: true,
+				release:       test.release,
+				tagSHA:        test.tagSHA,
+			})
+			if result.err == nil || !strings.Contains(result.output, test.wantErr) {
+				t.Fatalf("error = %v, output = %q, want %q", result.err, result.output, test.wantErr)
+			}
+			if strings.Contains(result.log, "release upload") ||
+				strings.Contains(result.log, "release create") {
+				t.Fatalf("mismatch attempted mutation: %q", result.log)
+			}
+		})
 	}
 }
 

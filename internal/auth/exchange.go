@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/packagemaze/maze-cli/internal/api"
 	"github.com/packagemaze/maze-cli/internal/ci"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/identity"
 	"github.com/packagemaze/maze-cli/internal/output"
 )
 
@@ -90,7 +92,10 @@ type ResolvedConfig struct {
 	ProviderValue ci.Provider
 	// ProviderNamed says the caller chose ProviderValue with --provider.
 	ProviderNamed bool
-	FormatValue   output.Format
+	// ImplicitAudience says Audience was derived from defaults rather than set
+	// explicitly via --audience.
+	ImplicitAudience bool
+	FormatValue      output.Format
 }
 
 func Exchange(ctx context.Context, config Config, deps Dependencies) (output.Result, ResolvedConfig, error) {
@@ -101,6 +106,11 @@ func Exchange(ctx context.Context, config Config, deps Dependencies) (output.Res
 	oidcToken, provider, err := acquireIdentityToken(ctx, resolved, deps)
 	if err != nil {
 		return output.Result{}, ResolvedConfig{}, err
+	}
+	if resolved.ProviderValue != ci.ProviderManual && oidcToken != "" {
+		if err := verifyIdentityTokenAudience(oidcToken, resolved.Audience); err != nil {
+			return output.Result{}, ResolvedConfig{}, err
+		}
 	}
 	packageName := strings.TrimSpace(resolved.Package)
 	var requestPackage *string
@@ -143,6 +153,9 @@ func Exchange(ctx context.Context, config Config, deps Dependencies) (output.Res
 	if err != nil {
 		return output.Result{}, ResolvedConfig{}, err
 	}
+	if err := validateExchangeResponseURLs(response, resolved.AllowInsecureLocalhost); err != nil {
+		return output.Result{}, ResolvedConfig{}, err
+	}
 	return output.Result{
 		Token:            response.Token,
 		ExpiresAt:        response.ExpiresAt,
@@ -161,8 +174,87 @@ func Exchange(ctx context.Context, config Config, deps Dependencies) (output.Res
 	}, resolved, nil
 }
 
+func verifyIdentityTokenAudience(oidcToken string, expectedAudience string) error {
+	decoded, err := identity.Decode(oidcToken)
+	if err != nil {
+		return nil
+	}
+	rawAud, exists := decoded.Claims["aud"]
+	if !exists || rawAud == nil {
+		return nil
+	}
+	switch aud := rawAud.(type) {
+	case string:
+		if aud == expectedAudience {
+			return nil
+		}
+		return fmt.Errorf("identity token audience does not match expected audience %s; refusing to send it to %s", expectedAudience, expectedAudience)
+	case []any:
+		for _, entry := range aud {
+			if value, ok := entry.(string); ok && value == expectedAudience {
+				return nil
+			}
+		}
+		return fmt.Errorf("identity token audience does not match expected audience %s; refusing to send it to a mismatched API endpoint", expectedAudience)
+	default:
+		return fmt.Errorf("identity token audience claim has an unsupported shape; refusing to send it")
+	}
+}
+
+func validateExchangeResponseURLs(response api.CITokenResponse, allowInsecureLocalhost bool) error {
+	if strings.TrimSpace(response.FeedBaseURL) != "" {
+		if err := validateFeedResponseURL(response.FeedBaseURL, allowInsecureLocalhost); err != nil {
+			return fmt.Errorf("PackageMaze returned an unsafe feed_base_url: %w", err)
+		}
+	}
+	if len(response.Feeds) > 0 {
+		var entries []struct {
+			FeedBaseURL string `json:"feed_base_url"`
+		}
+		if err := json.Unmarshal(response.Feeds, &entries); err != nil {
+			return errors.New("PackageMaze returned an unreadable feeds list")
+		}
+		for _, entry := range entries {
+			if strings.TrimSpace(entry.FeedBaseURL) == "" {
+				continue
+			}
+			if err := validateFeedResponseURL(entry.FeedBaseURL, allowInsecureLocalhost); err != nil {
+				return fmt.Errorf("PackageMaze returned an unsafe feeds[].feed_base_url: %w", err)
+			}
+		}
+	}
+	if strings.TrimSpace(response.BuildURL) != "" {
+		if err := validateBuildResponseURL(response.BuildURL, allowInsecureLocalhost); err != nil {
+			return fmt.Errorf("PackageMaze returned an unsafe build_url: %w", err)
+		}
+	}
+	return nil
+}
+
+func validateFeedResponseURL(raw string, allowInsecureLocalhost bool) error {
+	trimmed := strings.TrimSpace(raw)
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return errors.New("must be an absolute URL without userinfo, query, or fragment")
+	}
+	return endpoint.ValidateURL("feed-base-url", trimmed, allowInsecureLocalhost)
+}
+
+func validateBuildResponseURL(raw string, allowInsecureLocalhost bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") && !strings.ContainsAny(trimmed, "\\ \t\r\n") {
+		return nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" || parsed.User != nil {
+		return errors.New("must be an absolute https URL without userinfo or a relative path")
+	}
+	return endpoint.ValidateURL("build-url", trimmed, allowInsecureLocalhost)
+}
+
 func Resolve(config Config, deps Dependencies) (ResolvedConfig, error) {
 	env := lookupEnv(deps)
+	implicitAudience := strings.TrimSpace(config.Audience) == ""
 	config = withIdentitySourceDefaults(config, env)
 	config.SetupInvocationID = firstNonEmpty(
 		config.SetupInvocationID,
@@ -185,6 +277,7 @@ func Resolve(config Config, deps Dependencies) (ResolvedConfig, error) {
 	if err != nil {
 		return ResolvedConfig{}, err
 	}
+	resolved.ImplicitAudience = implicitAudience
 	resolved.FormatValue = formatValue
 	if err := validateResolved(resolved, env); err != nil {
 		return ResolvedConfig{}, err
@@ -291,11 +384,13 @@ func validateReported(flag string, value *string) error {
 // needs, so commands that never exchange it share exchange-oidc's handling.
 func ResolveIdentitySource(config Config, deps Dependencies) (ResolvedConfig, error) {
 	env := lookupEnv(deps)
+	implicitAudience := strings.TrimSpace(config.Audience) == ""
 	config = withIdentitySourceDefaults(config, env)
 	resolved, err := resolveIdentitySource(config, env)
 	if err != nil {
 		return ResolvedConfig{}, err
 	}
+	resolved.ImplicitAudience = implicitAudience
 	if err := validateEndpoints(resolved); err != nil {
 		return ResolvedConfig{}, err
 	}
@@ -316,14 +411,24 @@ func AcquireIdentityToken(ctx context.Context, config ResolvedConfig, deps Depen
 }
 
 func withIdentitySourceDefaults(config Config, env ci.LookupEnv) Config {
+	explicitBaseURL := strings.TrimSpace(config.BaseURL) != ""
+	explicitAPIURL := strings.TrimSpace(config.APIURL) != ""
 	config.BaseURL = firstNonEmpty(config.BaseURL, envValue(env, "MAZE_BASE_URL"), DefaultBaseURL)
 	config.BaseURL = strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
-	if config.APIURL == "" {
+	if !explicitAPIURL {
 		config.APIURL = config.BaseURL + "/v1"
 	}
 	config.APIURL = strings.TrimRight(strings.TrimSpace(config.APIURL), "/")
-	if config.Audience == "" {
-		config.Audience = config.BaseURL
+	if strings.TrimSpace(config.Audience) == "" {
+		if explicitAPIURL && !explicitBaseURL {
+			if origin, ok := urlOrigin(config.APIURL); ok {
+				config.Audience = origin
+			} else {
+				config.Audience = config.APIURL
+			}
+		} else {
+			config.Audience = config.BaseURL
+		}
 	}
 	config.Audience = strings.TrimSpace(config.Audience)
 	config.OIDCTokenEnv = firstNonEmpty(config.OIDCTokenEnv, DefaultOIDCTokenEnv)
@@ -343,7 +448,22 @@ func validateEndpoints(config ResolvedConfig) error {
 	if strings.TrimSpace(config.Audience) == "" {
 		return fmt.Errorf("--audience must not be empty")
 	}
+	if config.ImplicitAudience {
+		audOrigin, audOK := urlOrigin(config.Audience)
+		apiOrigin, apiOK := urlOrigin(config.APIURL)
+		if !audOK || !apiOK || !strings.EqualFold(audOrigin, apiOrigin) {
+			return fmt.Errorf("implicit OIDC audience %s does not match --api-url origin; pass --audience explicitly if a different audience is intended", config.Audience)
+		}
+	}
 	return nil
+}
+
+func urlOrigin(raw string) (string, bool) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !parsed.IsAbs() || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host), true
 }
 
 func trimmedOptional(value *string) *string {
@@ -515,7 +635,7 @@ func requestGitHubToken(ctx context.Context, config ResolvedConfig, deps Depende
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: config.Timeout}
 	}
-	return ci.RequestGitHubOIDCToken(ctx, config.Audience, env, httpClient)
+	return ci.RequestGitHubOIDCTokenWithInsecureLocalhost(ctx, config.Audience, env, httpClient, config.AllowInsecureLocalhost)
 }
 
 func missingIdentityTokenError(config ResolvedConfig) error {

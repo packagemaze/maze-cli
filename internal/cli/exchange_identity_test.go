@@ -40,7 +40,7 @@ func runIdentityExchange(t *testing.T, env map[string]string, stdin string, resp
 	command.SetOut(&stdout)
 	command.SetErr(&stderr)
 	command.SetIn(strings.NewReader(stdin))
-	command.SetArgs(append([]string{"auth", "exchange-oidc", "--api-url", server.URL, "--allow-insecure-localhost"}, args...))
+	command.SetArgs(append([]string{"auth", "exchange-oidc", "--api-url", server.URL, "--audience", "https://api.packagemaze.com", "--allow-insecure-localhost"}, args...))
 	run.err = command.Execute()
 	run.stdout, run.stderr = stdout.String(), stderr.String()
 	run.body = maskRetrySecret(t, run.body)

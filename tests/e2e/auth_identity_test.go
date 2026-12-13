@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -142,8 +143,8 @@ func TestExchangeOIDCInjectedIdentityAgainstLocalBackendAPI(t *testing.T) {
 	if request.authorization != "" {
 		t.Fatalf("maze sent Authorization %q; the platform adds it", request.authorization)
 	}
-	if string(request.body["audience"]) != `"https://api.packagemaze.com"` {
-		t.Fatalf("audience = %s", request.body["audience"])
+	if string(request.body["audience"]) != strconv.Quote(server.URL) {
+		t.Fatalf("audience = %s, want %s", request.body["audience"], strconv.Quote(server.URL))
 	}
 	requireRetrySecret(t, request)
 	if stdout != "maze_ci_fixture_token\n" {
