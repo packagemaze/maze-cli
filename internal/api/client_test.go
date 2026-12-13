@@ -678,3 +678,123 @@ func TestClientExchangeCIRefusalDetails(t *testing.T) {
 		})
 	}
 }
+
+func TestExchangeCIDoesNotFollowRedirects(t *testing.T) {
+	targetCalled := false
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		targetCalled = true
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, `{"token":"maze_ci_redirected","expires_at":"2026-06-08T12:30:00Z"}`)
+	}))
+	defer target.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	_, err := NewClient(server.URL+"/v1", server.Client()).ExchangeCI(context.Background(), CITokenRequest{
+		Provider: "oidc", Feed: "your-org/npm", Purpose: "install", Audience: server.URL, OIDCToken: "oidc-secret-token",
+	})
+	if err == nil {
+		t.Fatal("expected redirect refusal")
+	}
+	if targetCalled {
+		t.Fatal("redirect target was contacted; OIDC token could have leaked")
+	}
+	if strings.Contains(err.Error(), "oidc-secret-token") {
+		t.Fatalf("error echoed OIDC secret: %v", err)
+	}
+}
+
+func TestExchangeCIRejectsUntrustedDetailsURLAndSanitizesRefusalFields(t *testing.T) {
+	tests := []struct {
+		name     string
+		extra    string
+		wantText string
+		unwanted string
+	}{
+		{
+			name:     "untrusted details_url host is ignored",
+			extra:    `,"details_url":"https://evil.example/acme/sign-ins/x"`,
+			wantText: todaysRejectedIdentityChecks,
+			unwanted: "evil.example",
+		},
+		{
+			name:     "details_url with userinfo is ignored",
+			extra:    `,"details_url":"https://attacker@www.packagemaze.com/acme/sign-ins/x"`,
+			wantText: todaysRejectedIdentityChecks,
+			unwanted: "attacker@",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.WriteHeader(http.StatusUnauthorized)
+				_, _ = writer.Write([]byte(`{"detail":{` + todaysRejectedIdentityDetail + test.extra + `}}`))
+			}))
+			defer server.Close()
+
+			_, err := NewClient(server.URL+"/v1", server.Client()).ExchangeCI(context.Background(), CITokenRequest{
+				Provider: "oidc", Feed: "your-org/npm", Purpose: "install", Audience: server.URL, OIDCToken: "oidc-secret",
+			})
+			if err == nil {
+				t.Fatal("expected refusal")
+			}
+			if !strings.Contains(err.Error(), test.wantText) || strings.Contains(err.Error(), test.unwanted) {
+				t.Fatalf("error = %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestExchangeCISanitizesControlCharsInStructuredErrorAndRejectsControlCharsInSuccess(t *testing.T) {
+	t.Run("structured error code and detail escape terminal escapes", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+			writer.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(writer, `{"detail":{"code":"bad\u001b[31mcode","message":"denied\u001b]0;title\u0007\n::error::forged","recovery":"fix\r\nnow"}}`)
+		}))
+		defer server.Close()
+
+		_, err := NewClient(server.URL+"/v1", server.Client()).ExchangeCI(context.Background(), CITokenRequest{
+			Provider: "oidc", Feed: "your-org/npm", Purpose: "install", Audience: server.URL, OIDCToken: "oidc-secret",
+		})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.ContainsAny(err.Error(), "\x1b\x07\r") {
+			t.Fatalf("raw control characters leaked into error: %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), `\u001b[31m`) {
+			t.Fatalf("expected escaped ANSI sequence in error: %q", err.Error())
+		}
+	})
+
+	t.Run("success response with control character in token or URL is rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{name: "newline in token", body: `{"token":"maze_ci_ok\n::stop-commands::x","expires_at":"2026-06-08T12:30:00Z"}`},
+			{name: "escape in feed_base_url", body: `{"token":"maze_ci_ok","expires_at":"2026-06-08T12:30:00Z","feed_base_url":"https://pkg.packagemaze.com/org/npm\u001b[2J"}`},
+			{name: "bidi in build_url", body: `{"token":"maze_ci_ok","expires_at":"2026-06-08T12:30:00Z","build_url":"https://www.packagemaze.com/org/builds/1\u202e"}`},
+			{name: "line separator in feeds", body: `{"token":"maze_ci_ok","expires_at":"2026-06-08T12:30:00Z","feeds":[{"artifact_protocol":"npm","feed":"org/npm","feed_base_url":"https://pkg.packagemaze.com/org/npm\u2028"}]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+					writer.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(writer, tc.body)
+				}))
+				defer server.Close()
+
+				_, err := NewClient(server.URL+"/v1", server.Client()).ExchangeCI(context.Background(), CITokenRequest{
+					Provider: "oidc", Feed: "your-org/npm", Purpose: "install", Audience: server.URL, OIDCToken: "oidc-secret",
+				})
+				if err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+			})
+		}
+	})
+}

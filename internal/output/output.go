@@ -1,12 +1,15 @@
 package output
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 )
 
 type Format string
@@ -70,9 +73,15 @@ func Write(result Result, config WriteConfig) error {
 	}
 	switch config.Format {
 	case "", FormatToken:
+		if err := validateLineValue("token", result.Token); err != nil {
+			return err
+		}
 		_, err := fmt.Fprintln(stdout, result.Token)
 		return err
 	case FormatJSON:
+		if err := validateLineValue("token", result.Token); err != nil {
+			return err
+		}
 		return writeJSON(stdout, result)
 	case FormatShell:
 		return writeShell(stdout, result)
@@ -114,9 +123,35 @@ func writeJSON(writer io.Writer, result Result) error {
 		ArtifactProtocol: result.ArtifactProtocol,
 		Feeds:            result.Feeds,
 	}
-	encoder := json.NewEncoder(writer)
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
 	encoder.SetIndent("", "  ")
-	return encoder.Encode(payload)
+	if err := encoder.Encode(payload); err != nil {
+		return err
+	}
+	_, err := io.WriteString(writer, escapeJSONControls(buffer.String()))
+	return err
+}
+
+func escapeJSONControls(encoded string) string {
+	var out strings.Builder
+	out.Grow(len(encoded))
+	for _, r := range encoded {
+		if r == '\n' || r == '\r' || r == '\t' {
+			out.WriteRune(r)
+			continue
+		}
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			if high, low := utf16.EncodeRune(r); high != unicode.ReplacementChar {
+				fmt.Fprintf(&out, `\u%04x\u%04x`, high, low)
+			} else {
+				fmt.Fprintf(&out, `\u%04x`, r)
+			}
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
 }
 
 func writeShell(writer io.Writer, result Result) error {
@@ -139,6 +174,11 @@ func writeShell(writer io.Writer, result Result) error {
 	}
 	if result.BuildURL != "" {
 		exports = append(exports, namedValue{name: "MAZE_BUILD_URL", value: result.BuildURL})
+	}
+	for _, export := range exports {
+		if err := validateLineValue(export.name, export.value); err != nil {
+			return err
+		}
 	}
 	for _, export := range exports {
 		if _, err := fmt.Fprintf(writer, "export %s=%s\n", export.name, shellQuote(export.value)); err != nil {
@@ -219,6 +259,23 @@ func validateGitHubOutputValue(name string, value string) error {
 	}
 	if strings.ContainsAny(value, "\r\n") {
 		return fmt.Errorf("GitHub output %s contains a newline", name)
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return fmt.Errorf("GitHub output %s contains an invalid control character", name)
+		}
+	}
+	return nil
+}
+
+func validateLineValue(name string, value string) error {
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("output %s contains a newline", name)
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return fmt.Errorf("output %s contains an invalid control character", name)
+		}
 	}
 	return nil
 }

@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -501,4 +503,152 @@ func equalOptional(got *string, want *string) bool {
 		return got == want
 	}
 	return *got == *want
+}
+
+type staticResponseExchanger struct {
+	response api.CITokenResponse
+	called   bool
+}
+
+func (e *staticResponseExchanger) ExchangeCI(_ context.Context, _ api.CITokenRequest) (api.CITokenResponse, error) {
+	e.called = true
+	return e.response, nil
+}
+
+func testJWT(claims string) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(claims))
+	return header + "." + payload + ".c2ln"
+}
+
+func TestResolveBindsImplicitAudienceToAPIURLAndRejectsOriginMismatch(t *testing.T) {
+	resolved, err := Resolve(Config{
+		Provider: "oidc",
+		APIURL:   "https://staging-api.example.com/v1",
+		Feeds:    []string{"your-org/npm"},
+		Purpose:  "install",
+	}, Dependencies{Env: mapLookup(nil)})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resolved.Audience != "https://staging-api.example.com" {
+		t.Fatalf("Audience = %q, want %q", resolved.Audience, "https://staging-api.example.com")
+	}
+
+	_, err = Resolve(Config{
+		Provider: "oidc",
+		BaseURL:  "https://one.example.com",
+		APIURL:   "https://two.example.com/v1",
+		Feeds:    []string{"your-org/npm"},
+		Purpose:  "install",
+	}, Dependencies{Env: mapLookup(nil)})
+	if err == nil || !strings.Contains(err.Error(), "does not match --api-url origin") {
+		t.Fatalf("expected origin mismatch error, got %v", err)
+	}
+}
+
+func TestExchangeRejectsMismatchedJWTAudienceBeforeCallingBackend(t *testing.T) {
+	badToken := testJWT(`{"iss":"https://token.actions.githubusercontent.com","aud":"https://other.example.com"}`)
+	exchanger := &recordingExchanger{t: t}
+	_, _, err := Exchange(context.Background(), Config{
+		Provider: "oidc",
+		Feeds:    []string{"your-org/npm"},
+		Purpose:  "install",
+	}, Dependencies{
+		Env:       mapLookup(map[string]string{"MAZE_OIDC_TOKEN": badToken}),
+		Exchanger: exchanger,
+	})
+	if err == nil || !strings.Contains(err.Error(), "audience") {
+		t.Fatalf("expected audience mismatch error, got %v", err)
+	}
+	if exchanger.called {
+		t.Fatal("backend was called despite JWT audience mismatch")
+	}
+	if strings.Contains(err.Error(), badToken) {
+		t.Fatalf("error leaked raw JWT: %v", err)
+	}
+
+	goodToken := testJWT(`{"iss":"https://token.actions.githubusercontent.com","aud":["https://other.example.com","https://api.packagemaze.com"]}`)
+	_, _, err = Exchange(context.Background(), Config{
+		Provider: "oidc",
+		Feeds:    []string{"your-org/npm"},
+		Purpose:  "install",
+	}, Dependencies{
+		Env:       mapLookup(map[string]string{"MAZE_OIDC_TOKEN": goodToken}),
+		Exchanger: exchanger,
+	})
+	if err != nil {
+		t.Fatalf("matching JWT audience failed: %v", err)
+	}
+	if !exchanger.called {
+		t.Fatal("backend was not called for matching JWT audience")
+	}
+}
+
+func TestExchangeRejectsInsecureResponseURLsWithoutLocalhostOptIn(t *testing.T) {
+	cases := []struct {
+		name     string
+		response api.CITokenResponse
+	}{
+		{
+			name: "http non-loopback feed_base_url",
+			response: api.CITokenResponse{
+				Token:       "maze_ci_ok",
+				ExpiresAt:   fixedClock().Add(time.Hour),
+				Feed:        "your-org/npm",
+				FeedBaseURL: "http://pkg.example.com/your-org/npm",
+			},
+		},
+		{
+			name: "http loopback feed_base_url without opt-in",
+			response: api.CITokenResponse{
+				Token:       "maze_ci_ok",
+				ExpiresAt:   fixedClock().Add(time.Hour),
+				Feed:        "your-org/npm",
+				FeedBaseURL: "http://127.0.0.1:8787/your-org/npm",
+			},
+		},
+		{
+			name: "http feed_base_url inside feeds array",
+			response: api.CITokenResponse{
+				Token:     "maze_ci_ok",
+				ExpiresAt: fixedClock().Add(time.Hour),
+				Feeds:     json.RawMessage(`[{"artifact_protocol":"npm","feed":"your-org/npm","feed_base_url":"http://pkg.example.com/your-org/npm"}]`),
+			},
+		},
+		{
+			name: "javascript build_url",
+			response: api.CITokenResponse{
+				Token:     "maze_ci_ok",
+				ExpiresAt: fixedClock().Add(time.Hour),
+				Feed:      "your-org/npm",
+				BuildURL:  "javascript:alert(1)",
+			},
+		},
+		{
+			name: "feed_base_url with embedded userinfo",
+			response: api.CITokenResponse{
+				Token:       "maze_ci_ok",
+				ExpiresAt:   fixedClock().Add(time.Hour),
+				Feed:        "your-org/npm",
+				FeedBaseURL: "https://attacker@pkg.packagemaze.com/your-org/npm",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			exchanger := &staticResponseExchanger{response: tc.response}
+			_, _, err := Exchange(context.Background(), Config{
+				Provider: "manual",
+				Feeds:    []string{"your-org/npm"},
+				Purpose:  "install",
+			}, Dependencies{
+				Env:       mapLookup(map[string]string{"MAZE_OIDC_TOKEN": "manual-oidc"}),
+				Exchanger: exchanger,
+			})
+			if err == nil {
+				t.Fatalf("expected insecure URL rejection for %s", tc.name)
+			}
+		})
+	}
 }

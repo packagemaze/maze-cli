@@ -16,6 +16,8 @@ import (
 	"testing"
 )
 
+const buildTestCommit = "0123456789abcdef0123456789abcdef01234567"
+
 func TestBuildReleaseAssetsProducesAllOfficialPlatformArchives(t *testing.T) {
 	if testing.Short() {
 		t.Skip("cross-compiles the CLI for every official platform")
@@ -74,7 +76,7 @@ func TestBuildReleaseAssetsProducesAllOfficialPlatformArchives(t *testing.T) {
 		if err != nil {
 			t.Fatalf("run built maze version: %v\n%s", err, output)
 		}
-		if !strings.HasPrefix(string(output), "maze 9.9.9-test (build-test-commit, ") {
+		if !strings.HasPrefix(string(output), "maze 9.9.9-test ("+buildTestCommit+", ") {
 			t.Fatalf("version output = %q", output)
 		}
 	}
@@ -82,17 +84,33 @@ func TestBuildReleaseAssetsProducesAllOfficialPlatformArchives(t *testing.T) {
 
 func TestBuildReleaseAssetsRejectsNonVersionTags(t *testing.T) {
 	root := repositoryRoot(t)
-	command := exec.Command("bash", filepath.Join(root, "scripts", "build-release-assets.sh"))
-	command.Dir = root
-	command.Env = append(
-		os.Environ(),
-		"DIST_DIR="+filepath.Join(t.TempDir(), "dist"),
-		"RELEASE_TAG=9.9.9",
-		"RELEASE_COMMIT=build-test-commit",
-	)
-	output, err := command.CombinedOutput()
-	if err == nil || !strings.Contains(string(output), "maze CLI release tags must use v*") {
-		t.Fatalf("error = %v, output = %q", err, output)
+	tests := []struct {
+		name    string
+		tag     string
+		commit  string
+		wantErr string
+	}{
+		{name: "missing v prefix", tag: "9.9.9", commit: buildTestCommit, wantErr: "maze CLI release tags must use v"},
+		{name: "ldflags injection in tag", tag: "v1.0.0 -extldflags=-Wl,--version", commit: buildTestCommit, wantErr: "maze CLI release tags must use v"},
+		{name: "newline in tag", tag: "v1.0.0\n-X foo=bar", commit: buildTestCommit, wantErr: "maze CLI release tags must use v"},
+		{name: "non-hex commit", tag: "v1.0.0", commit: "build-test-commit", wantErr: "hexadecimal commit SHA"},
+		{name: "ldflags injection in commit", tag: "v1.0.0", commit: "01234567 -linkmode=external", wantErr: "hexadecimal commit SHA"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			command := exec.Command("bash", filepath.Join(root, "scripts", "build-release-assets.sh"))
+			command.Dir = root
+			command.Env = append(
+				os.Environ(),
+				"DIST_DIR="+filepath.Join(t.TempDir(), "dist"),
+				"RELEASE_TAG="+test.tag,
+				"RELEASE_COMMIT="+test.commit,
+			)
+			output, err := command.CombinedOutput()
+			if err == nil || !strings.Contains(string(output), test.wantErr) {
+				t.Fatalf("error = %v, output = %q, want %q", err, output, test.wantErr)
+			}
+		})
 	}
 }
 
@@ -106,7 +124,7 @@ func runBuildReleaseAssets(t *testing.T, releaseTag string) string {
 		os.Environ(),
 		"DIST_DIR="+distDir,
 		"RELEASE_TAG="+releaseTag,
-		"RELEASE_COMMIT=build-test-commit",
+		"RELEASE_COMMIT="+buildTestCommit,
 	)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build release assets: %v\n%s", err, output)

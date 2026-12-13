@@ -104,7 +104,7 @@ func runExchange(t *testing.T, status int, response string, args ...string) (str
 	defer server.Close()
 	stdout, _, err := runCommandWithDeps(
 		auth.Dependencies{Env: mapLookup(map[string]string{"MAZE_OIDC_TOKEN": "manual-oidc"}), HTTPClient: server.Client()},
-		append([]string{"auth", "exchange-oidc", "--provider", "manual", "--api-url", server.URL, "--allow-insecure-localhost"}, args...)...,
+		append([]string{"auth", "exchange-oidc", "--provider", "manual", "--api-url", server.URL, "--audience", "https://api.packagemaze.com", "--allow-insecure-localhost"}, args...)...,
 	)
 	return stdout, maskRetrySecret(t, body), err
 }

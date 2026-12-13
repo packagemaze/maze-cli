@@ -220,7 +220,7 @@ func TestShowIdentityCommandPrintsClaimsWithoutContactingPackageMaze(t *testing.
 		"Issuer:    https://ci.example.com\n",
 		"Expires:   2100-01-01 00:00:00 UTC (in ",
 		"Key id:    key-1\n",
-		"  repository  acme/app\n",
+		"  - repository  acme/app\n",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("stdout missing %q:\n%s", want, output)

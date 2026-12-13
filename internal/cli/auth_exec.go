@@ -114,7 +114,7 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 	if err != nil {
 		return err
 	}
-	feeds, err := grantedFeeds(result)
+	feeds, err := grantedFeeds(result, resolved.AllowInsecureLocalhost)
 	if err != nil {
 		return err
 	}
@@ -129,13 +129,15 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 	if err != nil {
 		return err
 	}
+	childContribution := contribution
+	childContribution.Clear = append(append([]string(nil), contribution.Clear...), consumedIdentityTokenEnvNames(resolved)...)
 	if resolved.Verbose {
-		describeExec(cmd.ErrOrStderr(), providerDiagnostic(resolved, result.Provider), feeds, contribution)
+		describeExec(cmd.ErrOrStderr(), providerDiagnostic(resolved, result.Provider), feeds, childContribution)
 	}
 	code, err := execDeps.Run(subprocess.Spec{
 		Path:   argv[0],
 		Args:   argv[1:],
-		Env:    clientconfig.Environ(execDeps.Environ(), contribution),
+		Env:    clientconfig.Environ(execDeps.Environ(), childContribution),
 		Stdin:  cmd.InOrStdin(),
 		Stdout: cmd.OutOrStdout(),
 		Stderr: cmd.ErrOrStderr(),
@@ -149,6 +151,30 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 	return nil
 }
 
+func consumedIdentityTokenEnvNames(resolved auth.ResolvedConfig) []string {
+	candidates := []string{
+		resolved.OIDCTokenEnv,
+		auth.DefaultOIDCTokenEnv,
+		auth.IdentityTokenEnv,
+		"PACKAGEMAZE_OIDC_TOKEN",
+	}
+	seen := map[string]bool{}
+	names := make([]string, 0, len(candidates))
+	for _, name := range candidates {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToUpper(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		names = append(names, name)
+	}
+	return names
+}
+
 func removeWorkspace(workspace *clientconfig.Workspace, stderr io.Writer) {
 	if err := workspace.Close(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "maze auth exec: could not remove %s: %v\n", workspace.Dir(), err)
@@ -157,9 +183,9 @@ func removeWorkspace(workspace *clientconfig.Workspace, stderr io.Writer) {
 
 // grantedFeeds reads the Feeds the Token covers from PackageMaze's answer:
 // its own fields for one Feed, one feeds entry each for several.
-func grantedFeeds(result output.Result) ([]clientconfig.Feed, error) {
+func grantedFeeds(result output.Result, allowInsecureLocalhost bool) ([]clientconfig.Feed, error) {
 	if len(result.Feeds) == 0 {
-		feed, err := clientconfig.NewFeed(result.Feed, result.ArtifactProtocol, result.FeedBaseURL)
+		feed, err := clientconfig.NewFeed(result.Feed, result.ArtifactProtocol, result.FeedBaseURL, allowInsecureLocalhost)
 		return []clientconfig.Feed{feed}, err
 	}
 	var entries []struct {
@@ -172,7 +198,7 @@ func grantedFeeds(result output.Result) ([]clientconfig.Feed, error) {
 	}
 	feeds := make([]clientconfig.Feed, 0, len(entries))
 	for _, entry := range entries {
-		feed, err := clientconfig.NewFeed(entry.Feed, entry.ArtifactProtocol, entry.FeedBaseURL)
+		feed, err := clientconfig.NewFeed(entry.Feed, entry.ArtifactProtocol, entry.FeedBaseURL, allowInsecureLocalhost)
 		if err != nil {
 			return nil, err
 		}

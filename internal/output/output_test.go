@@ -324,3 +324,43 @@ func TestWriteJSONOmitsAProviderTheRequestDidNotName(t *testing.T) {
 		t.Fatalf("provider should be omitted: %s", stdout.String())
 	}
 }
+
+func TestWriteRejectsControlAndBidiCharsAcrossTextFormatsAndEscapesInJSON(t *testing.T) {
+	badValues := []string{
+		"maze_ci_secret\x1b[31m",
+		"maze_ci_secret\u202e",
+		"maze_ci_secret\u2028",
+		"maze_ci_secret\r",
+	}
+	for _, value := range badValues {
+		result := testResult()
+		result.Token = value
+		for _, format := range []Format{FormatToken, FormatShell, FormatGitHubOutput} {
+			var stdout bytes.Buffer
+			cfg := WriteConfig{Format: format, Stdout: &stdout}
+			if format == FormatGitHubOutput {
+				cfg.GitHubOutputPath = filepath.Join(t.TempDir(), "gh-out")
+			}
+			if err := Write(result, cfg); err == nil {
+				t.Fatalf("format %s accepted unsafe token %q", format, value)
+			}
+		}
+	}
+
+	jsonResult := testResult()
+	jsonResult.BuildURL = "https://www.packagemaze.com/a\x7f\u009b\u202e\u2028\u2029b"
+	var jsonOut bytes.Buffer
+	if err := Write(jsonResult, WriteConfig{Format: FormatJSON, Stdout: &jsonOut}); err != nil {
+		t.Fatalf("Write JSON: %v", err)
+	}
+	raw := jsonOut.String()
+	for _, want := range []string{`\u007f`, `\u009b`, `\u202e`, `\u2028`, `\u2029`} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("JSON output %s missing %s", raw, want)
+		}
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(jsonOut.Bytes(), &decoded); err != nil {
+		t.Fatalf("JSON did not decode cleanly: %v", err)
+	}
+}

@@ -123,7 +123,7 @@ func TestRequestGitHubOIDCToken(t *testing.T) {
 	var gotAudience string
 	var gotAuthorization string
 	var attempts int
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		attempts++
 		gotAudience = request.URL.Query().Get("audience")
 		gotAuthorization = request.Header.Get("Authorization")
@@ -154,6 +154,58 @@ func TestRequestGitHubOIDCToken(t *testing.T) {
 	}
 	if attempts != 1 {
 		t.Fatalf("requests = %d, want 1", attempts)
+	}
+}
+
+func TestRequestGitHubOIDCTokenRejectsPlainHTTPAndRedirects(t *testing.T) {
+	_, err := RequestGitHubOIDCToken(
+		context.Background(),
+		"https://api.packagemaze.com",
+		mapLookup(map[string]string{
+			"ACTIONS_ID_TOKEN_REQUEST_URL":   "http://oidc.example/token",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN": "runtime-token",
+		}),
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "must use https") {
+		t.Fatalf("expected https error, got %v", err)
+	}
+	_, err = RequestGitHubOIDCTokenWithInsecureLocalhost(
+		context.Background(),
+		"https://api.packagemaze.com",
+		mapLookup(map[string]string{
+			"ACTIONS_ID_TOKEN_REQUEST_URL":   "http://oidc.example/token",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN": "runtime-token",
+		}),
+		nil,
+		true,
+	)
+	if err == nil || !strings.Contains(err.Error(), "must use https") {
+		t.Fatalf("expected remote http error even with allowInsecureLocalhost, got %v", err)
+	}
+
+	redirected := false
+	target := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		redirected = true
+		_, _ = writer.Write([]byte(`{"value":"should-not-follow"}`))
+	}))
+	defer target.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	_, err = RequestGitHubOIDCToken(
+		context.Background(),
+		"https://api.packagemaze.com",
+		mapLookup(map[string]string{
+			"ACTIONS_ID_TOKEN_REQUEST_URL":   origin.URL,
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN": "runtime-token",
+		}),
+		origin.Client(),
+	)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 307") || redirected {
+		t.Fatalf("expected redirect refusal without following, err = %v, redirected = %v", err, redirected)
 	}
 }
 

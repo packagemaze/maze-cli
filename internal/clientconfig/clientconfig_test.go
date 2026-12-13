@@ -13,7 +13,7 @@ import (
 
 func mustFeed(t *testing.T, reference, protocol, baseURL string) Feed {
 	t.Helper()
-	feed, err := NewFeed(reference, protocol, baseURL)
+	feed, err := NewFeed(reference, protocol, baseURL, false)
 	if err != nil {
 		t.Fatalf("NewFeed: %v", err)
 	}
@@ -32,10 +32,20 @@ func TestNewFeedKeepsTheFeedURLWithoutATrailingSlash(t *testing.T) {
 	if feed.BaseURL.String() != "https://pkg.packagemaze.com/acme/npm" {
 		t.Fatalf("BaseURL = %s", feed.BaseURL)
 	}
-	for _, bad := range []string{"", "pkg.packagemaze.com/acme/npm", "ftp://pkg.packagemaze.com/acme/npm", "https://user:pw@pkg.packagemaze.com/acme/npm", "https://pkg.packagemaze.com/acme/npm?x=1", "https://pkg.packagemaze.com/a\nb"} {
-		if _, err := NewFeed("acme/npm", "npm", bad); err == nil || !strings.Contains(err.Error(), "Feed acme/npm") {
+	for _, bad := range []string{"", "pkg.packagemaze.com/acme/npm", "ftp://pkg.packagemaze.com/acme/npm", "http://pkg.packagemaze.com/acme/npm", "http://127.0.0.1:8788/acme/npm", "https://user:pw@pkg.packagemaze.com/acme/npm", "https://pkg.packagemaze.com/acme/npm?x=1", "https://pkg.packagemaze.com/a\nb"} {
+		if _, err := NewFeed("acme/npm", "npm", bad, false); err == nil || !strings.Contains(err.Error(), "Feed acme/npm") {
 			t.Fatalf("NewFeed(%q) err = %v", bad, err)
 		}
+	}
+	if _, err := NewFeed("acme/npm", "npm", "http://pkg.packagemaze.com/acme/npm", true); err == nil {
+		t.Fatalf("expected non-loopback http Feed URL to be rejected even with allowInsecureLocalhost")
+	}
+	localFeed, err := NewFeed("acme/npm", "npm", "http://127.0.0.1:8788/acme/npm/", true)
+	if err != nil || localFeed.BaseURL.String() != "http://127.0.0.1:8788/acme/npm" {
+		t.Fatalf("loopback NewFeed = %+v, err = %v", localFeed, err)
+	}
+	if _, err := NewFeed("acme/npm\n\x1b[31mforged", "npm", "http://evil.example/npm", false); err == nil || strings.Contains(err.Error(), "\n") || strings.Contains(err.Error(), "\x1b") {
+		t.Fatalf("expected sanitized feed reference in error, got %v", err)
 	}
 }
 

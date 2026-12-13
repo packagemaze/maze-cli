@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -171,6 +172,16 @@ func RequestGitHubOIDCToken(
 	env LookupEnv,
 	httpClient *http.Client,
 ) (string, error) {
+	return RequestGitHubOIDCTokenWithInsecureLocalhost(ctx, audience, env, httpClient, false)
+}
+
+func RequestGitHubOIDCTokenWithInsecureLocalhost(
+	ctx context.Context,
+	audience string,
+	env LookupEnv,
+	httpClient *http.Client,
+	allowInsecureLocalhost bool,
+) (string, error) {
 	if env == nil {
 		env = DefaultLookupEnv
 	}
@@ -184,9 +195,9 @@ permissions:
   id-token: write`)
 	}
 
-	oidcURL, err := url.Parse(requestURL)
+	oidcURL, err := parseGitHubOIDCRequestURL(requestURL, allowInsecureLocalhost)
 	if err != nil {
-		return "", fmt.Errorf("GitHub Actions OIDC request URL is invalid")
+		return "", err
 	}
 	query := oidcURL.Query()
 	query.Set("audience", audience)
@@ -195,6 +206,10 @@ permissions:
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
+	clonedClient := *httpClient
+	clonedClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, oidcURL.String(), nil)
 	if err != nil {
 		return "", fmt.Errorf("build GitHub Actions OIDC request: %w", err)
@@ -202,7 +217,7 @@ permissions:
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "bearer "+strings.TrimSpace(requestToken))
 
-	response, err := requestGitHubOIDCWithRetry(ctx, httpClient, request)
+	response, err := requestGitHubOIDCWithRetry(ctx, &clonedClient, request)
 	if err != nil {
 		return "", fmt.Errorf("request GitHub Actions OIDC token: %w", safeGitHubOIDCError(err, strings.TrimSpace(requestToken)))
 	}
@@ -218,6 +233,29 @@ permissions:
 		return "", fmt.Errorf("GitHub Actions OIDC token response was not valid JSON")
 	}
 	return cleanToken(payload.Value, "GitHub Actions OIDC response")
+}
+
+func parseGitHubOIDCRequestURL(rawURL string, allowInsecureLocalhost bool) (*url.URL, error) {
+	oidcURL, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !oidcURL.IsAbs() || oidcURL.Host == "" || oidcURL.User != nil {
+		return nil, errors.New("GitHub Actions OIDC request URL is invalid")
+	}
+	if oidcURL.Scheme == "https" {
+		return oidcURL, nil
+	}
+	if oidcURL.Scheme == "http" && allowInsecureLocalhost && isLoopbackHost(oidcURL.Hostname()) {
+		return oidcURL, nil
+	}
+	return nil, errors.New("GitHub Actions OIDC request URL must use https; use --allow-insecure-localhost only for local http endpoints")
+}
+
+func isLoopbackHost(host string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(host))
+	if normalized == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(normalized)
+	return ip != nil && ip.IsLoopback()
 }
 
 func RequestCircleCIToken(

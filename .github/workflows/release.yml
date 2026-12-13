@@ -64,10 +64,10 @@ jobs:
           else
             release_tag="v0.0.0-dev"
           fi
-          case "$release_tag" in
-            v*) ;;
-            *) printf 'maze CLI release tags must use v*: %s\n' "$release_tag" >&2; exit 1 ;;
-          esac
+          if [[ "$release_tag" == *$'\n'* || "$release_tag" == *$'\r'* || ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            printf 'maze CLI release tags must use vMAJOR.MINOR.PATCH (optional -prerelease) without whitespace or control characters.\n' >&2
+            exit 1
+          fi
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             peeled="$(git ls-remote origin "refs/tags/${release_tag}^{}" | cut -f1)"
             plain="$(git ls-remote origin "refs/tags/${release_tag}" | cut -f1)"
