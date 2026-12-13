@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 type Format string
@@ -40,7 +43,7 @@ func Write(report Report, format Format, writer io.Writer, tokenValues ...string
 		if err != nil {
 			return err
 		}
-		rendered = string(encoded) + "\n"
+		rendered = escapeJSONUnsafeRunes(string(encoded)) + "\n"
 	default:
 		return fmt.Errorf("format must be markdown or json")
 	}
@@ -51,11 +54,11 @@ func Write(report Report, format Format, writer io.Writer, tokenValues ...string
 func renderMarkdown(report Report) string {
 	var out strings.Builder
 	out.WriteString("# maze doctor\n\n")
-	out.WriteString(fmt.Sprintf("**%s**: %s\n", report.Status, statusSentence(report)))
+	out.WriteString(fmt.Sprintf("**%s**: %s\n", escapeInline(string(report.Status)), escapeInline(statusSentence(report))))
 	if len(report.Feeds) > 0 {
 		out.WriteString("\n## Feeds\n\n")
 		for _, feed := range report.Feeds {
-			out.WriteString(fmt.Sprintf("- %s (%s) at %s, named by %s\n", feed.Slug(), protocolLabel(feed.Protocol), feed.BaseURL, strings.Join(feed.Sources, ", ")))
+			out.WriteString(fmt.Sprintf("- %s (%s) at %s, named by %s\n", escapeInline(feed.Slug()), protocolLabel(feed.Protocol), escapeInline(feed.BaseURL), escapeInline(strings.Join(feed.Sources, ", "))))
 		}
 	}
 	if len(report.Checks) > 0 {
@@ -63,31 +66,83 @@ func renderMarkdown(report Report) string {
 		for _, item := range report.Checks {
 			scope := ""
 			if item.Feed != "" {
-				scope = " " + item.Feed
+				scope = " " + escapeInline(item.Feed)
 			}
-			out.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s\n", item.Status, item.Code, scope, item.Summary))
-			out.WriteString(fmt.Sprintf("  Next step: %s\n", item.Remediation))
+			out.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s\n", escapeInline(string(item.Status)), escapeInline(item.Code), scope, escapeInline(item.Summary)))
+			out.WriteString(fmt.Sprintf("  Next step: %s\n", escapeInline(item.Remediation)))
 		}
 	}
 	out.WriteString("\n## Token\n\n")
-	out.WriteString(tokenSentence(report.Token) + "\n")
+	out.WriteString(escapeInline(tokenSentence(report.Token)) + "\n")
 	out.WriteString("\n## Configuration read\n\n")
 	if len(report.Configuration) == 0 {
-		out.WriteString(fmt.Sprintf("No package-client configuration was found in %s.\n", report.Directory))
+		out.WriteString(fmt.Sprintf("No package-client configuration was found in %s.\n", escapeInline(report.Directory)))
 	}
 	for _, declaration := range report.Configuration {
-		out.WriteString(fmt.Sprintf("- %s %s: %s (%s)\n", declaration.Source, declaration.Setting, declaration.URL, declaration.Client))
+		out.WriteString(fmt.Sprintf("- %s %s: %s (%s)\n", escapeInline(declaration.Source), escapeInline(declaration.Setting), escapeInline(declaration.URL), escapeInline(declaration.Client)))
 	}
 	if len(report.NotChecked) > 0 {
 		out.WriteString("\n## Not checked\n\n")
 		for _, item := range report.NotChecked {
-			out.WriteString(fmt.Sprintf("- `%s`: %s\n", item.Check, item.Reason))
+			out.WriteString(fmt.Sprintf("- `%s`: %s\n", escapeInline(item.Check), escapeInline(item.Reason)))
 		}
 	}
 	out.WriteString("\n## Next step\n\n")
-	out.WriteString(report.NextStep + "\n")
-	out.WriteString("\nDocs: " + strings.Join(report.Docs, ", ") + "\n")
+	out.WriteString(escapeInline(report.NextStep) + "\n")
+	out.WriteString("\nDocs: " + escapeInline(strings.Join(report.Docs, ", ")) + "\n")
 	return out.String()
+}
+
+// escapeInline ensures a rendered Markdown line cannot inject raw newlines,
+// ANSI/C1 control sequences, or Unicode BiDi/line-separator characters.
+func escapeInline(value string) string {
+	var out strings.Builder
+	for i := 0; i < len(value); {
+		r, width := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && width == 1 {
+			fmt.Fprintf(&out, `\x%02x`, value[i])
+			i++
+			continue
+		}
+		switch {
+		case r == '\n':
+			out.WriteString(`\n`)
+		case r == '\r':
+			out.WriteString(`\r`)
+		case r == '\t':
+			out.WriteString(`\t`)
+		case unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
+			writeJSONUnicodeEscape(&out, r)
+		default:
+			out.WriteRune(r)
+		}
+		i += width
+	}
+	return out.String()
+}
+
+// escapeJSONUnsafeRunes escapes DEL, C1 controls, Unicode Cf (BiDi), and
+// Zl/Zp runes inside serialized JSON using standard \uXXXX notation.
+func escapeJSONUnsafeRunes(raw string) string {
+	var out strings.Builder
+	out.Grow(len(raw))
+	for _, r := range raw {
+		if r == 0x7f || (r >= 0x80 && unicode.IsControl(r)) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			writeJSONUnicodeEscape(&out, r)
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
+func writeJSONUnicodeEscape(out *strings.Builder, r rune) {
+	if r <= 0xFFFF {
+		fmt.Fprintf(out, `\u%04x`, r)
+		return
+	}
+	high, low := utf16.EncodeRune(r)
+	fmt.Fprintf(out, `\u%04x\u%04x`, high, low)
 }
 
 func statusSentence(report Report) string {

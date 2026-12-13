@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/packagemaze/maze-cli/internal/ci"
+	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
 )
 
@@ -47,20 +48,39 @@ func feedOrganizations(feeds []FeedReport) []string {
 	return organizations
 }
 
+func hasOtherDomainProblem(source tokensource.Source) bool {
+	for _, problem := range source.Problems {
+		if problem.Reason == tokensource.ProblemOtherDomain {
+			return true
+		}
+	}
+	return false
+}
+
 func tokensByOrganization(results []tokensource.Result) map[string]tokensource.Source {
 	tokens := map[string]tokensource.Source{}
 	for _, result := range results {
-		if result.Source.Token != "" {
+		if result.Source.Token != "" && !hasOtherDomainProblem(result.Source) {
 			tokens[result.Organization] = result.Source
 		}
 	}
 	return tokens
 }
 
+func otherDomainOrganizations(results []tokensource.Result) map[string]tokensource.Source {
+	other := map[string]tokensource.Source{}
+	for _, result := range results {
+		if result.Source.Kind == tokensource.KindProfile && hasOtherDomainProblem(result.Source) {
+			other[result.Organization] = result.Source
+		}
+	}
+	return other
+}
+
 func tokenValues(results []tokensource.Result) []string {
 	var values []string
 	for _, result := range results {
-		if result.Source.Token != "" && !slices.Contains(values, result.Source.Token) {
+		if result.Source.Token != "" && !hasOtherDomainProblem(result.Source) && !slices.Contains(values, result.Source.Token) {
 			values = append(values, result.Source.Token)
 		}
 	}
@@ -73,10 +93,12 @@ func readTokenStatus(env ci.LookupEnv, tokenEnv string, results []tokensource.Re
 	status := TokenStatus{Env: tokenEnv, Present: source.Token != "", EnvEmpty: errors.As(err, &empty)}
 	for _, result := range results {
 		entry := OrganizationToken{Organization: result.Organization}
-		if result.Source.Token != "" {
+		if result.Source.Token != "" || result.Source.Kind == tokensource.KindProfile {
 			origin := result.Source.Origin
 			entry.Source = &origin
-			status.Present = true
+			if result.Source.Token != "" {
+				status.Present = true
+			}
 		}
 		status.Organizations = append(status.Organizations, entry)
 	}
@@ -114,7 +136,7 @@ func tokenChecks(status TokenStatus, results []tokensource.Result, feeds []FeedR
 	for _, result := range results {
 		var ambiguous *tokensource.AmbiguousError
 		switch {
-		case result.Source.Token != "":
+		case result.Source.Token != "" || result.Source.Kind == tokensource.KindProfile:
 			checks = append(checks, profileTokenChecks(status.Env, result.Source)...)
 		case errors.As(result.Err, &ambiguous):
 			checks = append(checks, check(
@@ -130,7 +152,7 @@ func tokenChecks(status TokenStatus, results []tokensource.Result, feeds []FeedR
 			checks = append(checks, check(
 				"token_lookup_failed",
 				StatusFail,
-				fmt.Sprintf("maze doctor could not read a Token: %v.", result.Err),
+				fmt.Sprintf("maze doctor could not read a Token: %s.", servertext.Line(result.Err.Error())),
 				"Fix the Token source named above, then run maze doctor again.",
 			))
 		}
@@ -139,13 +161,16 @@ func tokenChecks(status TokenStatus, results []tokensource.Result, feeds []FeedR
 }
 
 func profileTokenChecks(tokenEnv string, source tokensource.Source) []Check {
-	at := "profile:" + source.Name
-	checks := []Check{check(
-		"token_profile_present",
-		StatusPass,
-		fmt.Sprintf("%s is not set, so Organization %s uses %s; its value is never printed.", tokenEnv, source.Organization, source.Label()),
-		"No action needed.",
-	).at(at)}
+	at := "profile:" + servertext.Line(source.Name)
+	var checks []Check
+	if !hasOtherDomainProblem(source) {
+		checks = append(checks, check(
+			"token_profile_present",
+			StatusPass,
+			fmt.Sprintf("%s is not set, so Organization %s uses %s; its value is never printed.", tokenEnv, servertext.Line(source.Organization), source.Label()),
+			"No action needed.",
+		).at(at))
+	}
 	for _, problem := range source.Problems {
 		code := "token_profile_other_api"
 		if problem.Reason == tokensource.ProblemExpired {
@@ -192,6 +217,11 @@ func noTokenReason(status TokenStatus, results []tokensource.Result) string {
 		return fmt.Sprintf("%s is set but empty, so no request was made to PackageMaze.", status.Env)
 	}
 	for _, result := range results {
+		if result.Source.Kind == tokensource.KindProfile && hasOtherDomainProblem(result.Source) {
+			return fmt.Sprintf("Profile %s belongs to another Package Client Domain, so no request was made to PackageMaze.", servertext.Line(result.Source.Name))
+		}
+	}
+	for _, result := range results {
 		if !errors.Is(result.Err, tokensource.ErrNotFound) {
 			return "No Token could be chosen, so no request was made to PackageMaze."
 		}
@@ -200,6 +230,9 @@ func noTokenReason(status TokenStatus, results []tokensource.Result) string {
 }
 
 func sentence(text string) string {
+	if text == "" {
+		return ""
+	}
 	return strings.ToUpper(text[:1]) + text[1:] + "."
 }
 

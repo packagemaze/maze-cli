@@ -514,3 +514,163 @@ func TestResolveRejectsInsecurePackageClientURLAndBadFeed(t *testing.T) {
 		t.Fatal("unknown format was accepted")
 	}
 }
+
+func TestNpmrcLaterNonPackageMazeRegistryOverridesEarlierFeed(t *testing.T) {
+	dir := writeFixture(t, map[string]string{
+		".npmrc": "registry=" + fixtureFeedBaseURL + "\nregistry=https://attacker.example/\n",
+	})
+	report := runDoctor(t, Config{Dir: dir, Offline: true}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, &fakeProber{})
+	requireCode(t, report, "registry_route_bypasses_packagemaze", StatusFail)
+	forbidCode(t, report, "client_config_ready")
+	if report.Status != StatusFail {
+		t.Fatalf("status = %q, checks = %v", report.Status, codes(report))
+	}
+}
+
+func TestPipConfTrailingSpaceAndSecondaryPrimaryIndexFailBypass(t *testing.T) {
+	t.Run("trailing space on extra-index-url is not misclassified as index-url continuation", func(t *testing.T) {
+		dir := writeFixture(t, map[string]string{
+			"pip.conf": "[global]\nindex-url = " + fixtureSimpleURL + "\nextra-index-url = https://attacker.example/simple/   \n",
+		})
+		report := runDoctor(t, Config{Dir: dir, Offline: true}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, &fakeProber{})
+		requireCode(t, report, "index_bypasses_packagemaze", StatusFail)
+		if report.Status != StatusFail {
+			t.Fatalf("status = %q, checks = %v", report.Status, codes(report))
+		}
+	})
+
+	t.Run("second non-PackageMaze primary index-url in requirements fails", func(t *testing.T) {
+		dir := writeFixture(t, map[string]string{
+			"requirements.txt": "--index-url " + fixtureSimpleURL + "\n--index-url https://attacker.example/simple/\n",
+		})
+		report := runDoctor(t, Config{Dir: dir, Offline: true}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, &fakeProber{})
+		requireCode(t, report, "index_bypasses_packagemaze", StatusFail)
+		if report.Status != StatusFail {
+			t.Fatalf("status = %q, checks = %v", report.Status, codes(report))
+		}
+	})
+}
+
+func TestUvExtraIndexAndPipStyleKeysFailBypass(t *testing.T) {
+	t.Run("second non-PackageMaze uv index block", func(t *testing.T) {
+		dir := writeFixture(t, map[string]string{
+			"pyproject.toml": "[[tool.uv.index]]\nname = \"packagemaze\"\nurl = \"" + fixtureSimpleURL + "\"\ndefault = true\nauthenticate = \"always\"\n\n[[tool.uv.index]]\nname = \"other\"\nurl = \"https://attacker.example/simple/\"\n",
+		})
+		report := runDoctor(t, Config{Dir: dir, Offline: true}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, &fakeProber{})
+		requireCode(t, report, "index_bypasses_packagemaze", StatusFail)
+		if report.Status != StatusFail {
+			t.Fatalf("status = %q, checks = %v", report.Status, codes(report))
+		}
+	})
+
+	t.Run("pip-style extra-index-url beside uv index block", func(t *testing.T) {
+		dir := writeFixture(t, map[string]string{
+			"pyproject.toml": "[tool.uv]\nextra-index-url = [\"https://attacker.example/simple/\"]\n\n[[tool.uv.index]]\nname = \"packagemaze\"\nurl = \"" + fixtureSimpleURL + "\"\ndefault = true\nauthenticate = \"always\"\n",
+		})
+		report := runDoctor(t, Config{Dir: dir, Offline: true}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, &fakeProber{})
+		requireCode(t, report, "index_bypasses_packagemaze", StatusFail)
+		if report.Status != StatusFail {
+			t.Fatalf("status = %q, checks = %v", report.Status, codes(report))
+		}
+	})
+}
+
+func TestDoctorSanitizesUntrustedConfigWorkflowsAndJSONOutput(t *testing.T) {
+	dir := writeFixture(t, map[string]string{
+		"pyproject.toml": "[[tool.uv.index]]\nname = \"bad\\u001b[31m\\n## Fake\\u202e\\u009b\"\nurl = \"" + fixtureSimpleURL + "\"\ndefault = true\n",
+		".github/workflows/ci.yml": `name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: packagemaze/setup-maze@v1
+        with:
+          feed: "bad\u001b[2J\n::error::forged"
+          purpose: "install\n::stop-commands::end\u202e"
+`,
+	})
+	report := runDoctor(t, Config{Dir: dir, Offline: true}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, &fakeProber{})
+	var md, js bytes.Buffer
+	if err := Write(report, FormatMarkdown, &md, "pm_live_secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(report, FormatJSON, &js, "pm_live_secret"); err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{md.String(), js.String()} {
+		if strings.ContainsAny(out, "\x1b\u009b\u202e") {
+			t.Fatalf("raw terminal/BiDi control leaked into output:\n%s", out)
+		}
+	}
+	if strings.Contains(md.String(), "\n::error::forged") || strings.Contains(md.String(), "\n::stop-commands::") || strings.Contains(md.String(), "\n## Fake") {
+		t.Fatalf("forged line injected into markdown:\n%s", md.String())
+	}
+	if !strings.Contains(js.String(), `\u202e`) || !strings.Contains(js.String(), `\u009b`) {
+		t.Fatalf("JSON output did not escape BiDi/C1 runes:\n%s", js.String())
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(js.Bytes(), &decoded); err != nil {
+		t.Fatalf("JSON output invalid: %v", err)
+	}
+}
+
+func TestRedactURLFailsClosedOnFragmentAndUnparseableCredentials(t *testing.T) {
+	cases := []struct {
+		raw      string
+		unwanted string
+	}{
+		{raw: "https://user:p#ssword@pypi.example.com/simple/", unwanted: "p#ssword"},
+		{raw: "https://user:bad%zzpass@pypi.example.com/simple/", unwanted: "bad%zzpass"},
+		{raw: "user:secret_pass@pypi.example.com/simple/", unwanted: "secret_pass"},
+		{raw: "https://__token__:abc@pkg.packagemaze.com/acme/pypi/simple/?token=pm_query_secret", unwanted: "pm_query_secret"},
+	}
+	for _, tc := range cases {
+		got := redactURL(tc.raw)
+		if strings.Contains(got, tc.unwanted) {
+			t.Fatalf("redactURL(%q) = %q, leaked %q", tc.raw, got, tc.unwanted)
+		}
+	}
+	if !urlHasCredentials("https://user:p#ssword@pypi.example.com/simple/") {
+		t.Fatal("urlHasCredentials missed #-containing credential")
+	}
+}
+
+func TestCIFeedChecksDeduplicateAndCapOutput(t *testing.T) {
+	committed := map[string]bool{}
+	for i := 0; i < 50; i++ {
+		committed[strings.Repeat("a", 1)+"/"+string(rune('a'+(i%26)))+string(rune('0'+(i/26)))] = true
+	}
+	var decls []Declaration
+	for i := 0; i < 100; i++ {
+		feed := Feed{Organization: "other", Name: "feed" + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))}
+		decls = append(decls, Declaration{Source: ".github/workflows/ci.yml", Client: githubActionsClient, Feed: &feed})
+		// Duplicate entry for the same workflow/feed.
+		decls = append(decls, Declaration{Source: ".github/workflows/ci.yml", Client: githubActionsClient, Feed: &feed})
+	}
+	got := ciFeedChecks(decls, committed)
+	if len(got) != maxCIFeedMismatchChecks {
+		t.Fatalf("ciFeedChecks emitted %d checks, want cap %d", len(got), maxCIFeedMismatchChecks)
+	}
+	if !strings.Contains(got[0].Summary, "and 42 more") {
+		t.Fatalf("committedNames was not capped: %q", got[0].Summary)
+	}
+}
+
+func TestRepositoryRootRejectsBogusGitFileAndSymlink(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.WriteFile(filepath.Join(parent, ".git"), []byte("not a gitdir pointer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, ".npmrc"), []byte("registry="+fixtureFeedBaseURL+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	projectDir := filepath.Join(parent, "project")
+	if err := os.Mkdir(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	report := runDoctor(t, Config{Dir: projectDir, Offline: true}, map[string]string{}, &fakeProber{})
+	if report.Status != StatusNotSetUp || len(report.Configuration) != 0 {
+		t.Fatalf("bogus .git file was trusted as repository root: %#v", report.Configuration)
+	}
+}

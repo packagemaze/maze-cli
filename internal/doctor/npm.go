@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
 type npmrcEntry struct {
@@ -98,57 +100,102 @@ func npmRegistryShapeCheck(declaration Declaration, rest string) Check {
 }
 
 func npmCredentialCheck(source string, key string, value string) Check {
+	safeSource := servertext.Line(source)
+	safeKey := servertext.Line(key)
 	switch {
 	case containsLiteralTokenSecret(value):
-		return literalTokenCheck(source, key)
+		return literalTokenCheck(safeSource, safeKey)
 	case strings.Contains(value, "${"):
-		return credentialPlaceholderCheck(source, key)
+		return credentialPlaceholderCheck(safeSource, safeKey)
 	default:
-		return committedCredentialCheck(source, key)
+		return committedCredentialCheck(safeSource, safeKey)
 	}
 }
 
 func readNpmrc(file projectFile, domain packageClientDomain, pnpmInUse bool) reading {
 	var result reading
-	var defaultFeed *Feed
-	var scopedFeeds []Declaration
-	var otherScopes []Declaration
+	safePath := servertext.Line(file.path)
+	type effectiveRegistry struct {
+		entry          npmrcEntry
+		declaration    Declaration
+		rest           string
+		sawPackageMaze bool
+		earlierFeed    *Feed
+	}
+	effectiveOrder := []string{}
+	effectiveByKey := map[string]*effectiveRegistry{}
+
 	for _, entry := range parseNpmrc(file.content) {
 		lower := strings.ToLower(entry.key)
 		switch {
 		case lower == "registry" || scopedRegistryKey.MatchString(entry.key):
-			declaration := result.npmRegistry(domain, file.path, "npm", entry.key, entry.value)
-			switch {
-			case declaration.Feed == nil && lower != "registry":
-				otherScopes = append(otherScopes, declaration)
-			case declaration.Feed != nil && lower == "registry":
-				defaultFeed = declaration.Feed
-			case declaration.Feed != nil:
-				scopedFeeds = append(scopedFeeds, declaration)
+			declaration, rest := domain.declaration(file.path, "npm", ProtocolNpm, entry.key, entry.value)
+			result.declare(declaration)
+			existing, seen := effectiveByKey[lower]
+			if !seen {
+				existing = &effectiveRegistry{}
+				effectiveByKey[lower] = existing
+				effectiveOrder = append(effectiveOrder, lower)
 			}
+			if declaration.Feed != nil {
+				existing.sawPackageMaze = true
+				feedCopy := *declaration.Feed
+				existing.earlierFeed = &feedCopy
+			}
+			existing.entry = entry
+			existing.declaration = declaration
+			existing.rest = rest
 		case isNpmCredentialKey(entry.key):
-			credential := npmCredentialCheck(file.path, entry.key, entry.value)
+			credential := npmCredentialCheck(safePath, entry.key, entry.value)
 			if pnpmInUse && credential.Code == "client_config_credential_placeholder" {
-				credential = pnpmPlaceholderCheck(file.path, entry.key)
+				credential = pnpmPlaceholderCheck(safePath, servertext.Line(entry.key))
 			}
 			result.add(credential)
 		case lower == "always-auth":
 			result.add(check(
 				"client_config_stale_setting",
 				StatusWarning,
-				fmt.Sprintf("%s sets always-auth, which current npm ignores and which can mask the registry you configured.", file.path),
+				fmt.Sprintf("%s sets always-auth, which current npm ignores and which can mask the registry you configured.", safePath),
 				"Delete the always-auth line.",
-			).at(file.path))
+			).at(safePath))
 		}
 	}
+
+	var defaultFeed *Feed
+	var scopedFeeds []Declaration
+	var otherScopes []Declaration
+	for _, lower := range effectiveOrder {
+		state := effectiveByKey[lower]
+		declaration := state.declaration
+		if declaration.Feed != nil {
+			result.add(npmRegistryShapeCheck(declaration, state.rest))
+		}
+		switch {
+		case lower == "registry" && declaration.Feed != nil:
+			defaultFeed = declaration.Feed
+		case lower == "registry" && declaration.Feed == nil && state.sawPackageMaze && state.earlierFeed != nil:
+			// An earlier PackageMaze default registry was overridden by a later non-PackageMaze assignment.
+			result.add(check(
+				"registry_route_bypasses_packagemaze",
+				StatusFail,
+				fmt.Sprintf("%s overrides Feed %s with a later registry assignment pointing at %s.", safePath, state.earlierFeed.Slug(), urlHost(declaration.URL)),
+				fmt.Sprintf("Remove the later non-PackageMaze registry= assignment so npm and pnpm install through Feed %s (%s). See %s", state.earlierFeed.Slug(), state.earlierFeed.BaseURL, DocsSetUpNpmAndPnpm),
+			).at(safePath).forFeed(*state.earlierFeed))
+		case lower != "registry" && declaration.Feed == nil:
+			otherScopes = append(otherScopes, declaration)
+		case lower != "registry" && declaration.Feed != nil:
+			scopedFeeds = append(scopedFeeds, declaration)
+		}
+	}
+
 	if defaultFeed == nil {
 		for _, declaration := range scopedFeeds {
 			result.add(check(
 				"packagemaze_scoped_route_only",
 				StatusWarning,
-				fmt.Sprintf("%s routes only %s through Feed %s; every other package still installs from the default registry.", file.path, strings.TrimSuffix(declaration.Setting, ":registry"), declaration.Feed.Slug()),
+				fmt.Sprintf("%s routes only %s through Feed %s; every other package still installs from the default registry.", safePath, strings.TrimSuffix(declaration.Setting, ":registry"), declaration.Feed.Slug()),
 				fmt.Sprintf("Make the Feed the default registry: registry=%s. See %s", declaration.Feed.BaseURL, DocsSetUpNpmAndPnpm),
-			).at(file.path).forFeed(*declaration.Feed))
+			).at(safePath).forFeed(*declaration.Feed))
 		}
 		return result
 	}
@@ -156,15 +203,16 @@ func readNpmrc(file projectFile, domain packageClientDomain, pnpmInUse bool) rea
 		result.add(check(
 			"registry_route_bypasses_packagemaze",
 			StatusWarning,
-			fmt.Sprintf("%s routes %s to %s, outside Feed %s.", file.path, strings.TrimSuffix(declaration.Setting, ":registry"), urlHost(declaration.URL), defaultFeed.Slug()),
+			fmt.Sprintf("%s routes %s to %s, outside Feed %s.", safePath, strings.TrimSuffix(declaration.Setting, ":registry"), urlHost(declaration.URL), defaultFeed.Slug()),
 			"Prefer linking that source to the Feed and deleting the scope mapping, so every install goes through PackageMaze. Keep a direct mapping only for an intentional gradual migration.",
-		).at(file.path).forFeed(*defaultFeed))
+		).at(safePath).forFeed(*defaultFeed))
 	}
 	return result
 }
 
 func readYarnrc(file projectFile, domain packageClientDomain) reading {
 	var result reading
+	safePath := servertext.Line(file.path)
 	root := asMap(parseYAML(file.content))
 	if root == nil {
 		return result
@@ -186,25 +234,25 @@ func readYarnrc(file projectFile, domain packageClientDomain) reading {
 			}
 		}
 		if token := asString(settings["npmAuthToken"]); token != "" {
-			result.add(npmCredentialCheck(file.path, "npmScopes."+scope+".npmAuthToken", token))
+			result.add(npmCredentialCheck(safePath, "npmScopes."+scope+".npmAuthToken", token))
 		}
 	}
 	if token := asString(root["npmAuthToken"]); token != "" {
-		result.add(npmCredentialCheck(file.path, "npmAuthToken", token))
+		result.add(npmCredentialCheck(safePath, "npmAuthToken", token))
 	}
 	registries := asMap(root["npmRegistries"])
 	for _, registry := range sortedKeys(registries) {
 		if token := asString(asMap(registries[registry])["npmAuthToken"]); token != "" {
-			result.add(npmCredentialCheck(file.path, "npmRegistries."+redactURL(registry)+".npmAuthToken", token))
+			result.add(npmCredentialCheck(safePath, "npmRegistries."+redactURL(registry)+".npmAuthToken", token))
 		}
 	}
 	if registryFeed != nil && !asBool(root["npmAlwaysAuth"]) {
 		result.add(check(
 			"client_config_incomplete",
 			StatusWarning,
-			fmt.Sprintf("%s does not set npmAlwaysAuth: true, so Yarn may fetch from Feed %s without sending its credential.", file.path, registryFeed.Slug()),
+			fmt.Sprintf("%s does not set npmAlwaysAuth: true, so Yarn may fetch from Feed %s without sending its credential.", safePath, registryFeed.Slug()),
 			"Add npmAlwaysAuth: true next to npmRegistryServer, as the Feed's Setup Instructions show.",
-		).at(file.path).forFeed(*registryFeed))
+		).at(safePath).forFeed(*registryFeed))
 	}
 	return result
 }

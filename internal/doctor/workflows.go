@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
 const setupMazeAction = "packagemaze/setup-maze"
@@ -25,6 +27,7 @@ func readWorkflows(p *project, domain packageClientDomain) reading {
 
 func readWorkflow(file projectFile, domain packageClientDomain) reading {
 	var result reading
+	safePath := servertext.Line(file.path)
 	workflow := asMap(parseYAML(file.content))
 	workflowGrantsIDToken := grantsIDToken(workflow["permissions"])
 	jobs := asMap(workflow["jobs"])
@@ -45,11 +48,11 @@ func readWorkflow(file projectFile, domain packageClientDomain) reading {
 			if slug == "" {
 				continue
 			}
-			purpose := asString(with["purpose"])
+			purpose := servertext.Line(asString(with["purpose"]))
 			if purpose == "" {
 				purpose = "install"
 			}
-			declaration := Declaration{Source: file.path, Client: githubActionsClient, Protocol: protocol, Setting: "setup-maze feed (" + purpose + ")", URL: slug}
+			declaration := Declaration{Source: safePath, Client: githubActionsClient, Protocol: protocol, Setting: "setup-maze feed (" + purpose + ")", URL: servertext.Line(redactURL(slug))}
 			if feed, ok := domain.feedFromSlug(slug); ok {
 				declaration.Feed = &feed
 				declaration.URL = feed.BaseURL
@@ -60,9 +63,9 @@ func readWorkflow(file projectFile, domain packageClientDomain) reading {
 			result.add(check(
 				"ci_missing_id_token_permission",
 				StatusFail,
-				fmt.Sprintf("%s runs %s without permissions.id-token: write, so GitHub Actions issues no OIDC token and setup-maze cannot mint a PackageMaze Token.", file.path, setupMazeAction),
+				fmt.Sprintf("%s runs %s without permissions.id-token: write, so GitHub Actions issues no OIDC token and setup-maze cannot mint a PackageMaze Token.", safePath, setupMazeAction),
 				fmt.Sprintf("Add permissions with id-token: write (and contents: read) to the workflow or that job, and make sure the Feed has a CI access rule for this repository. See %s", DocsSetUpCI),
-			).at(file.path))
+			).at(safePath))
 		}
 	}
 	return result
