@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/login"
 )
 
@@ -13,8 +14,11 @@ var profileNow = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 func profileDeps(t *testing.T, env map[string]string, profiles map[string]login.Profile) Dependencies {
 	t.Helper()
 	configDir := t.TempDir()
+	store := keystore.NewMemoryStore()
 	for name, profile := range profiles {
-		if err := login.SaveProfile(login.CredentialsPath(configDir), name, profile); err != nil {
+		secret := profile.Token
+		profile.Token = ""
+		if err := login.SaveProfileWithSecret(login.CredentialsPath(configDir), name, profile, secret, store); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -24,7 +28,8 @@ func profileDeps(t *testing.T, env map[string]string, profiles map[string]login.
 			value, ok := env[name]
 			return value, ok
 		},
-		Now: func() time.Time { return profileNow },
+		Now:         func() time.Time { return profileNow },
+		SecretStore: store,
 	}
 }
 

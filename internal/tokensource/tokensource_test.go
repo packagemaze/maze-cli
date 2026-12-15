@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/login"
 )
 
@@ -16,15 +17,18 @@ const packageClientURL = "https://pkg.packagemaze.com"
 
 var now = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
-func savedProfiles(t *testing.T, profiles map[string]login.Profile) func() (string, error) {
+func savedProfiles(t *testing.T, profiles map[string]login.Profile) (func() (string, error), keystore.Store) {
 	t.Helper()
 	dir := t.TempDir()
+	store := keystore.NewMemoryStore()
 	for name, profile := range profiles {
-		if err := login.SaveProfile(login.CredentialsPath(dir), name, profile); err != nil {
+		secret := profile.Token
+		profile.Token = ""
+		if err := login.SaveProfileWithSecret(login.CredentialsPath(dir), name, profile, secret, store); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return func() (string, error) { return dir, nil }
+	return func() (string, error) { return dir, nil }, store
 }
 
 func saved(organization string) login.Profile {
@@ -80,7 +84,7 @@ func TestResolve(t *testing.T) {
 			lookup := test.lookup
 			lookup.Env = env(test.env)
 			lookup.TokenEnv = "MAZE_TOKEN"
-			lookup.ConfigDir = savedProfiles(t, test.profiles)
+			lookup.ConfigDir, lookup.SecretStore = savedProfiles(t, test.profiles)
 			lookup.PackageClientURL = packageClientURL
 			lookup.Now = func() time.Time { return now }
 			got, err := Resolve(lookup, test.org)
@@ -101,10 +105,12 @@ func TestResolveReportsAProfileThatMayNotWork(t *testing.T) {
 	expired := saved("acme")
 	expired.ExpiresAt = now.Add(-time.Minute).Format(time.RFC3339)
 	expired.PackageClientURL = "https://pkg.staging.packagemaze.com/"
+	configDir, store := savedProfiles(t, map[string]login.Profile{"work": expired})
 	source, err := Resolve(Lookup{
 		Env:              env(nil),
 		TokenEnv:         "MAZE_TOKEN",
-		ConfigDir:        savedProfiles(t, map[string]login.Profile{"work": expired}),
+		ConfigDir:        configDir,
+		SecretStore:      store,
 		PackageClientURL: packageClientURL,
 		Now:              func() time.Time { return now },
 	}, "acme")
@@ -138,11 +144,13 @@ func TestResolveWithoutAConfigDirectoryReadsNoProfile(t *testing.T) {
 
 func TestResolveEachGivesEveryOrganizationItsOwnProfile(t *testing.T) {
 	profiles := map[string]login.Profile{"work": saved("acme"), "home": saved("acme"), "beta": saved("beta")}
+	configDir, store := savedProfiles(t, profiles)
 	results := ResolveEach(Lookup{
-		Env:       env(nil),
-		TokenEnv:  "MAZE_TOKEN",
-		Profile:   "work",
-		ConfigDir: savedProfiles(t, profiles),
+		Env:         env(nil),
+		TokenEnv:    "MAZE_TOKEN",
+		Profile:     "work",
+		ConfigDir:   configDir,
+		SecretStore: store,
 	}, []string{"acme", "beta", "gamma"})
 	if results[0].Err != nil || results[0].Source.Name != "work" || results[0].Source.Token != "pm_acme" {
 		t.Fatalf("acme = %+v", results[0])
@@ -155,10 +163,11 @@ func TestResolveEachGivesEveryOrganizationItsOwnProfile(t *testing.T) {
 	}
 
 	inCI := ResolveEach(Lookup{
-		Env:       env(map[string]string{"CI": "true"}),
-		TokenEnv:  "MAZE_TOKEN",
-		Profile:   "work",
-		ConfigDir: savedProfiles(t, profiles),
+		Env:         env(map[string]string{"CI": "true"}),
+		TokenEnv:    "MAZE_TOKEN",
+		Profile:     "work",
+		ConfigDir:   configDir,
+		SecretStore: store,
 	}, []string{"acme", "beta"})
 	if inCI[0].Source.Name != "work" || !errors.Is(inCI[1].Err, ErrNotFound) {
 		t.Fatalf("CI reads only the profile it names: %+v", inCI)
@@ -168,10 +177,12 @@ func TestResolveEachGivesEveryOrganizationItsOwnProfile(t *testing.T) {
 func TestResolveWithholdsTokenOnOtherDomainAndBindsLegacyEmptyPackageClientURL(t *testing.T) {
 	other := saved("acme")
 	other.PackageClientURL = "https://pkg.staging.packagemaze.com"
+	otherDir, otherStore := savedProfiles(t, map[string]login.Profile{"work": other})
 	source, err := Resolve(Lookup{
 		Env:              env(nil),
 		TokenEnv:         "MAZE_TOKEN",
-		ConfigDir:        savedProfiles(t, map[string]login.Profile{"work": other}),
+		ConfigDir:        otherDir,
+		SecretStore:      otherStore,
 		PackageClientURL: packageClientURL,
 		Now:              func() time.Time { return now },
 	}, "acme")
@@ -187,10 +198,12 @@ func TestResolveWithholdsTokenOnOtherDomainAndBindsLegacyEmptyPackageClientURL(t
 
 	legacy := saved("acme")
 	legacy.PackageClientURL = ""
+	legacyDir, legacyStore := savedProfiles(t, map[string]login.Profile{"legacy": legacy})
 	source, err = Resolve(Lookup{
 		Env:              env(nil),
 		TokenEnv:         "MAZE_TOKEN",
-		ConfigDir:        savedProfiles(t, map[string]login.Profile{"legacy": legacy}),
+		ConfigDir:        legacyDir,
+		SecretStore:      legacyStore,
 		PackageClientURL: "https://pkg.other.example",
 		Now:              func() time.Time { return now },
 	}, "acme")
@@ -222,10 +235,67 @@ func TestResolveWithholdsTokenOnOtherDomainAndBindsLegacyEmptyPackageClientURL(t
 		TokenEnv:         "MAZE_TOKEN",
 		Profile:          "bad",
 		ConfigDir:        func() (string, error) { return badDir, nil },
+		SecretStore:      keystore.NewMemoryStore(),
 		PackageClientURL: packageClientURL,
 		Now:              func() time.Time { return now },
 	}, "acme")
 	if err == nil || strings.ContainsAny(err.Error(), "\x1b\n") {
 		t.Fatalf("invalid saved organization was not rejected/sanitized: %v", err)
+	}
+}
+
+func TestResolveMigratesLegacyPlaintextProfileOnlyWhenOptedIn(t *testing.T) {
+	dir := t.TempDir()
+	path := login.CredentialsPath(dir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyJSON := `{"profiles":{"acme":{"api_url":"https://api.packagemaze.com/v1","package_client_url":"https://pkg.packagemaze.com","organization":"acme","token":"pm_legacy_plaintext","token_id":"tok_old","expires_at":"2026-11-20T13:00:00Z"}}}`
+	if err := os.WriteFile(path, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := keystore.NewMemoryStore()
+
+	// Read-only lookup (MigrateLegacy: false) returns the legacy token without modifying disk or keyring.
+	source, err := Resolve(Lookup{
+		Env:              env(nil),
+		TokenEnv:         "MAZE_TOKEN",
+		ConfigDir:        func() (string, error) { return dir, nil },
+		SecretStore:      store,
+		MigrateLegacy:    false,
+		PackageClientURL: packageClientURL,
+		Now:              func() time.Time { return now },
+	}, "acme")
+	if err != nil || source.Token != "pm_legacy_plaintext" {
+		t.Fatalf("read-only resolve = %+v, %v", source, err)
+	}
+	afterReadOnly, _ := os.ReadFile(path)
+	if string(afterReadOnly) != legacyJSON {
+		t.Fatalf("read-only lookup mutated credentials.json: %s", afterReadOnly)
+	}
+	if _, err := store.Get(keystore.ProfileService, "acme"); !errors.Is(err, keystore.ErrNotFound) {
+		t.Fatalf("read-only lookup wrote to keyring: %v", err)
+	}
+
+	// Migrating lookup (MigrateLegacy: true) moves the secret into the OS keyring and scrubs disk.
+	source, err = Resolve(Lookup{
+		Env:              env(nil),
+		TokenEnv:         "MAZE_TOKEN",
+		ConfigDir:        func() (string, error) { return dir, nil },
+		SecretStore:      store,
+		MigrateLegacy:    true,
+		PackageClientURL: packageClientURL,
+		Now:              func() time.Time { return now },
+	}, "acme")
+	if err != nil || source.Token != "pm_legacy_plaintext" {
+		t.Fatalf("migrating resolve = %+v, %v", source, err)
+	}
+	afterMigrate, _ := os.ReadFile(path)
+	if strings.Contains(string(afterMigrate), "pm_legacy_plaintext") {
+		t.Fatalf("plaintext secret remained on disk after migration: %s", afterMigrate)
+	}
+	stored, err := store.Get(keystore.ProfileService, "acme")
+	if err != nil || stored != "pm_legacy_plaintext" {
+		t.Fatalf("keyring secret after migration = %q, %v", stored, err)
 	}
 }

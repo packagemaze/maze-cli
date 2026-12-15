@@ -20,6 +20,9 @@ The implemented commands are:
 ```sh
 maze doctor
 maze auth login --org <organization>
+maze auth token --org <organization>
+maze auth env --org <organization>
+maze auth logout --org <organization>
 maze auth exchange-oidc
 maze auth exec -- <command>
 maze auth show-identity
@@ -28,26 +31,35 @@ maze publish dist/* --feed <organization>/<feed>
 
 `maze doctor` diagnoses a repository's PackageMaze setup without changing it.
 `maze auth login` gets a person's machine a Token: it opens PackageMaze in the
-browser, waits while you approve the request there, saves the Token to a
-profile in your user config directory (`packagemaze/credentials.json`, mode
-0600) and verifies it. It prints the Organization and profile, never the Token.
-`maze publish` and `maze doctor` use that saved Token when `MAZE_TOKEN` is unset.
-Each Feed gets the profile saved for its own Organization; `--profile <name>`
-picks the profile for its Organization's Feeds only. A profile never serves
-another Organization's Feeds. In CI a profile is read only when `--profile`
-names it. The profile also records the Package Client Domain
-(`--package-client-url` or `MAZE_PACKAGE_CLIENT_URL` at login): `maze publish`
-refuses a profile whose Token expired or that was saved for another Package
-Client Domain, and also refuses a set but empty `MAZE_TOKEN`; `maze doctor`
-warns about all three, and about several profiles for one Organization.
-`maze auth exchange-oidc` exchanges a job's workload identity token for a
-short-lived PackageMaze Token. `maze auth exec` does the same exchange and
-runs a command with its package clients signed in to the Feeds.
-`maze auth show-identity` prints the claims in the job's identity token
-without signing in. `maze publish` sends local artifact facts
-to PackageMaze, executes the returned backend plan, uploads bytes, and waits for Publish
-Finalization by default. Local and staging development use the normal endpoint
-overrides.
+browser, waits while you approve the request there, saves the Token Secret in
+your OS keyring (macOS Keychain, Windows Credential Manager, or Linux Secret
+Service — never in plaintext on disk), saves non-secret profile metadata in
+your user config directory (`packagemaze/credentials.json`, mode 0600), seeds
+native Python keyring entries for any PyPI Feeds on the Token, and verifies it.
+It fails closed when no OS keyring is available and never prints the Token.
+`maze auth env` prints shell export commands (`eval "$(maze auth env --org
+<organization>)"`) so `npm`, Yarn, and `pnpm` can read `${MAZE_TOKEN}` without
+plaintext credentials on disk; `maze auth token` prints the raw Token Secret
+for user-level credential helpers such as a `pnpm` `tokenHelper` wrapper script;
+`maze auth logout` deletes a saved profile and removes its Token from the OS
+keyring. `maze publish` and `maze doctor` read the saved OS keyring Token when
+`MAZE_TOKEN` is unset. Each Feed gets the profile saved for its own
+Organization; `--profile <name>` picks the profile for its Organization's Feeds
+only. A profile never serves another Organization's Feeds. In CI a profile is
+read only when `--profile` names it. The profile also records the Package
+Client Domain (`--package-client-url` or `MAZE_PACKAGE_CLIENT_URL` at login):
+`maze publish`, `maze auth token`, and `maze auth env` refuse a profile whose
+Token expired or that was saved for another Package Client Domain, and `maze
+publish` also refuses a set but empty `MAZE_TOKEN`; `maze doctor` warns about
+all three, and about several profiles for one Organization, without ever
+writing files or modifying the OS keyring. `maze auth exchange-oidc` exchanges
+a job's workload identity token for a short-lived PackageMaze Token. `maze auth
+exec` does the same exchange and runs a command with its package clients signed
+in to the Feeds. `maze auth show-identity` prints the claims in the job's
+identity token without signing in. `maze publish` sends local artifact facts to
+PackageMaze, executes the returned backend plan, uploads bytes, and waits for
+Publish Finalization by default. Local and staging development use the normal
+endpoint overrides.
 
 ## Build And Test
 

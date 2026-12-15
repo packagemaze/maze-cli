@@ -49,15 +49,18 @@ type Organization struct {
 }
 
 type Feed struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	ArtifactProtocol string `json:"artifact_protocol,omitempty"`
+	FeedBaseURL      string `json:"feed_base_url,omitempty"`
 }
 
-// Collected carries the Token Secret. It is written to the profile and nowhere else.
+// Collected carries the Token Secret. It is stored in the OS keyring and nowhere else.
 type Collected struct {
 	TokenSecret  string       `json:"token_secret"`
 	TokenID      string       `json:"token_id"`
 	TokenName    string       `json:"token_name"`
+	UserLogin    string       `json:"user_login,omitempty"`
 	Access       string       `json:"access"`
 	Feeds        []Feed       `json:"feeds"`
 	ExpiresAt    string       `json:"expires_at"`

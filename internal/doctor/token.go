@@ -31,9 +31,11 @@ func lookUpTokens(config ResolvedConfig, feeds []FeedReport, deps Dependencies) 
 	return tokensource.ResolveEach(tokensource.Lookup{
 		ConfigDir:        deps.ConfigDir,
 		Env:              deps.Env,
+		MigrateLegacy:    false,
 		Now:              now,
 		PackageClientURL: config.PackageClientURL,
 		Profile:          config.Profile,
+		SecretStore:      deps.SecretStore,
 		TokenEnv:         config.TokenEnv,
 	}, organizations)
 }

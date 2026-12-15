@@ -5,40 +5,55 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/login"
 )
 
 var profileNow = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
+type profileFixture struct {
+	configDir func() (string, error)
+	store     keystore.Store
+}
+
 func savedProfile(organization string) login.Profile {
 	return login.Profile{PackageClientURL: "https://pkg.packagemaze.com", Organization: organization, Token: "pm_" + organization + "_secret", ExpiresAt: profileNow.Add(time.Hour).Format(time.RFC3339)}
 }
 
-func profileConfigDir(t *testing.T, profiles map[string]login.Profile) func() (string, error) {
+func profileConfigDir(t *testing.T, profiles map[string]login.Profile) profileFixture {
 	t.Helper()
 	dir := t.TempDir()
+	store := keystore.NewMemoryStore()
 	for name, profile := range profiles {
-		if err := login.SaveProfile(login.CredentialsPath(dir), name, profile); err != nil {
+		secret := profile.Token
+		profile.Token = ""
+		if err := login.SaveProfileWithSecret(login.CredentialsPath(dir), name, profile, secret, store); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return func() (string, error) { return dir, nil }
+	return profileFixture{
+		configDir: func() (string, error) { return dir, nil },
+		store:     store,
+	}
 }
 
-func runWithProfiles(t *testing.T, config Config, env map[string]string, configDir func() (string, error), prober *fakeProber) (Report, ResolvedConfig) {
+func runWithProfiles(t *testing.T, config Config, env map[string]string, fixture profileFixture, prober *fakeProber) (Report, ResolvedConfig) {
 	t.Helper()
 	if config.Dir == "" {
 		config.Dir = writeFixture(t, map[string]string{".npmrc": "registry=" + fixtureFeedBaseURL + "\n", "package.json": `{"name":"demo"}`})
 	}
 	report, resolved, err := Run(context.Background(), config, Dependencies{
-		ConfigDir: configDir,
-		Env:       mapEnv(env),
-		Now:       func() time.Time { return profileNow },
-		Prober:    prober,
+		ConfigDir:   fixture.configDir,
+		Env:         mapEnv(env),
+		Now:         func() time.Time { return profileNow },
+		Prober:      prober,
+		SecretStore: fixture.store,
 	})
 	if err != nil {
 		t.Fatalf("Run returned error: %v", err)
@@ -143,7 +158,7 @@ func TestDoctorReportsSeveralCandidateProfilesWithoutFailing(t *testing.T) {
 
 func TestDoctorReportsTokenLookupErrorsAsChecks(t *testing.T) {
 	prober := acceptingProber()
-	report, _ := runWithProfiles(t, Config{}, nil, func() (string, error) { return "", errors.New("$HOME is not defined") }, prober)
+	report, _ := runWithProfiles(t, Config{}, nil, profileFixture{configDir: func() (string, error) { return "", errors.New("$HOME is not defined") }}, prober)
 	failed := requireCode(t, report, "token_lookup_failed", StatusFail)
 	if !strings.Contains(failed.Summary, "$HOME is not defined") || len(prober.requests) != 0 {
 		t.Fatalf("check = %#v requests = %#v", failed, prober.requests)
@@ -173,10 +188,10 @@ func TestDoctorOfflineReportsAMissingExplicitProfile(t *testing.T) {
 }
 
 func TestDoctorOfflineReadsNoProfile(t *testing.T) {
-	configDir := func() (string, error) {
+	configDir := profileFixture{configDir: func() (string, error) {
 		t.Fatal("--offline read the saved profiles")
 		return "", nil
-	}
+	}}
 	report, _ := runWithProfiles(t, Config{Offline: true}, nil, configDir, &fakeProber{})
 	requireCode(t, report, "token_env_missing", StatusFail)
 	requireNotChecked(t, report, "live_token_check", "--offline")
@@ -267,7 +282,7 @@ func TestDoctorTokenSentenceMatchesTheLookup(t *testing.T) {
 		name      string
 		dir       func(t *testing.T) string
 		env       map[string]string
-		configDir func() (string, error)
+		configDir profileFixture
 		want      string
 	}{
 		{name: "the variable", env: map[string]string{"MAZE_TOKEN": "pm_env_secret"}, configDir: acme, want: "MAZE_TOKEN is set; its value is never printed."},
@@ -292,5 +307,34 @@ func TestDoctorTokenSentenceMatchesTheLookup(t *testing.T) {
 				t.Fatalf("markdown = %s", out.String())
 			}
 		})
+	}
+}
+
+func TestDoctorReadsLegacyPlaintextProfileWithoutWritingFilesOrKeyring(t *testing.T) {
+	dir := t.TempDir()
+	path := login.CredentialsPath(dir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyJSON := `{"profiles":{"work":{"api_url":"https://api.packagemaze.com/v1","package_client_url":"https://pkg.packagemaze.com","organization":"acme","token":"pm_legacy_doctor_secret","token_id":"tok_old","expires_at":"2026-11-20T13:00:00Z"}}}`
+	if err := os.WriteFile(path, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := keystore.NewMemoryStore()
+	prober := acceptingProber()
+	report, _ := runWithProfiles(t, Config{}, nil, profileFixture{
+		configDir: func() (string, error) { return dir, nil },
+		store:     store,
+	}, prober)
+	requireCode(t, report, "read_token_ready", StatusPass)
+	if len(prober.requests) != 1 || prober.requests[0].Token != "pm_legacy_doctor_secret" {
+		t.Fatalf("requests = %#v", prober.requests)
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != legacyJSON {
+		t.Fatalf("maze doctor modified credentials.json: %s", after)
+	}
+	if _, err := store.Get(keystore.ProfileService, "work"); !errors.Is(err, keystore.ErrNotFound) {
+		t.Fatalf("maze doctor wrote to OS keyring: %v", err)
 	}
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/ci"
 	mazeendpoint "github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
 	"github.com/packagemaze/maze-cli/internal/version"
@@ -66,6 +67,7 @@ type Dependencies struct {
 	Now                  func() time.Time
 	PublicationRequestID func() (string, error)
 	ResumeStore          PublicationResumeStore
+	SecretStore          keystore.Store
 	Sleep                func(context.Context, time.Duration) error
 	Stdin                io.Reader
 	Uploader             Uploader
@@ -1148,9 +1150,11 @@ func acquireToken(config Config, deps Dependencies) (string, error) {
 	source, err := tokensource.Resolve(tokensource.Lookup{
 		ConfigDir:        deps.ConfigDir,
 		Env:              env,
+		MigrateLegacy:    true,
 		Now:              func() time.Time { return dependencyNow(deps) },
 		PackageClientURL: config.PackageClientURL,
 		Profile:          config.Profile,
+		SecretStore:      deps.SecretStore,
 		TokenEnv:         config.TokenEnv,
 	}, organization)
 	if errors.Is(err, tokensource.ErrNotFound) {

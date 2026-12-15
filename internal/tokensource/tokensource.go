@@ -13,6 +13,7 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/ci"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/login"
 	"github.com/packagemaze/maze-cli/internal/servertext"
 )
@@ -57,6 +58,11 @@ type Lookup struct {
 	// Profile is --profile. It serves its own Organization; others use the profile saved for them.
 	Profile   string
 	ConfigDir func() (string, error)
+	// SecretStore resolves saved profile Tokens from the OS keyring.
+	SecretStore keystore.Store
+	// MigrateLegacy moves legacy plaintext Tokens from credentials.json into
+	// SecretStore on read. Read-only commands such as maze doctor leave this false.
+	MigrateLegacy bool
 	// PackageClientURL is the Package Client Domain the command talks to; a profile saved for another is a Problem.
 	PackageClientURL string
 	Now              func() time.Time
@@ -172,6 +178,9 @@ func ResolveEach(lookup Lookup, organizations []string) []Result {
 
 // FromEnv reads the Token variable alone. A variable that is set but empty is an error, not an absent Token.
 func FromEnv(env ci.LookupEnv, name string) (Source, error) {
+	if strings.TrimSpace(name) == "" {
+		return Source{}, ErrNotFound
+	}
 	value, ok := env(name)
 	if !ok {
 		return Source{}, ErrNotFound
@@ -227,17 +236,21 @@ func fromProfile(name string, profile login.Profile, path string, lookup Lookup)
 	if !endpoint.ValidFeedSegment(profile.Organization) {
 		return Source{}, fmt.Errorf("profile %s in %s has an invalid Organization", servertext.Line(name), path)
 	}
-	token := strings.TrimSpace(profile.Token)
-	if token == "" {
-		return Source{}, fmt.Errorf("profile %s in %s holds no Token; run maze auth login --org %s --profile %s", servertext.Line(name), path, servertext.Line(profile.Organization), servertext.Line(name))
-	}
 	foundProblems := problems(name, profile, lookup)
-	// Never return a saved Token to a caller targeting a different Package Client Domain.
+	otherDomain := false
 	for _, problem := range foundProblems {
 		if problem.Reason == ProblemOtherDomain {
-			token = ""
+			otherDomain = true
 			break
 		}
+	}
+	token, err := login.LoadProfileSecret(path, name, profile, lookup.SecretStore, lookup.MigrateLegacy && !otherDomain)
+	if err != nil {
+		return Source{}, err
+	}
+	// Never return a saved Token to a caller targeting a different Package Client Domain.
+	if otherDomain {
+		token = ""
 	}
 	return Source{
 		Origin:       Origin{Kind: KindProfile, Name: name},

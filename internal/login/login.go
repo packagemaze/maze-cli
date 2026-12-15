@@ -16,14 +16,16 @@ import (
 	"time"
 
 	"github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
 const (
-	defaultInterval = 2 * time.Second
-	maxPollInterval = 2 * time.Minute
-	maxFlowLifetime = 30 * time.Minute
-	maxTokenName    = 80
+	defaultInterval          = 2 * time.Second
+	maxPollInterval          = 2 * time.Minute
+	maxFlowLifetime          = 30 * time.Minute
+	maxTokenName             = 80
+	keyringAvailabilityProbe = "__packagemaze_availability_check__"
 )
 
 type Config struct {
@@ -45,6 +47,7 @@ type Dependencies struct {
 	Now         func() time.Time
 	ConfigDir   func() (string, error)
 	Hostname    func() (string, error)
+	SecretStore keystore.Store
 	Stderr      io.Writer
 }
 
@@ -52,12 +55,19 @@ type Result struct {
 	Organization Organization
 	Profile      string
 	Path         string
+	UserLogin    string
+	Feeds        []ProfileFeed
+	KeyringName  string
 }
 
-// Run starts the request, waits for the person's decision and saves the Token.
+// Run starts the request, waits for the person's decision and saves the Token
+// in the OS keyring. It never writes the Token Secret to disk in plaintext.
 func Run(ctx context.Context, config Config, deps Dependencies) (Result, error) {
 	request, profile, err := resolve(config, deps)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := checkSecretStoreAvailable(profile, deps.SecretStore); err != nil {
 		return Result{}, err
 	}
 	client := Client{APIURL: config.APIURL, HTTPClient: deps.HTTPClient}
@@ -81,8 +91,17 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Result, error) 
 		return Result{}, fmt.Errorf("find the user config directory: %w", err)
 	}
 	path := CredentialsPath(configDir)
-	saved := Profile{APIURL: config.APIURL, PackageClientURL: config.PackageClientURL, Organization: collected.Organization.Slug, Token: collected.TokenSecret, TokenID: collected.TokenID, ExpiresAt: collected.ExpiresAt}
-	if err := SaveProfile(path, profile, saved); err != nil {
+	feeds := profileFeedsFromCollected(collected, config.PackageClientURL)
+	saved := Profile{
+		APIURL:           config.APIURL,
+		PackageClientURL: config.PackageClientURL,
+		Organization:     collected.Organization.Slug,
+		UserLogin:        strings.TrimSpace(collected.UserLogin),
+		Feeds:            feeds,
+		TokenID:          collected.TokenID,
+		ExpiresAt:        collected.ExpiresAt,
+	}
+	if err := SaveProfileWithSecret(path, profile, saved, collected.TokenSecret, deps.SecretStore); err != nil {
 		return Result{}, fmt.Errorf("save profile %s: %w", profile, err)
 	}
 	if len(collected.Feeds) > 0 {
@@ -90,7 +109,45 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Result, error) 
 			return Result{}, fmt.Errorf("the Token was saved to profile %s but did not verify: %w", profile, err)
 		}
 	}
-	return Result{Organization: collected.Organization, Profile: profile, Path: path}, nil
+	return Result{
+		Organization: collected.Organization,
+		Profile:      profile,
+		Path:         path,
+		UserLogin:    saved.UserLogin,
+		Feeds:        feeds,
+		KeyringName:  deps.SecretStore.Name(),
+	}, nil
+}
+
+func checkSecretStoreAvailable(profile string, store keystore.Store) error {
+	if store == nil {
+		return fmt.Errorf("save profile %s: %w (maze auth login stores Tokens only in an OS keyring and never in plaintext; in headless or CI environments, set MAZE_TOKEN or use maze auth exchange-oidc)", profile, keystore.ErrUnavailable)
+	}
+	if _, err := store.Get(keystore.ProfileService, keyringAvailabilityProbe); errors.Is(err, keystore.ErrUnavailable) {
+		return fmt.Errorf("save profile %s: %w (maze auth login stores Tokens only in an OS keyring and never in plaintext; in headless or CI environments, set MAZE_TOKEN or use maze auth exchange-oidc)", profile, err)
+	}
+	return nil
+}
+
+func profileFeedsFromCollected(collected *Collected, packageClientURL string) []ProfileFeed {
+	if len(collected.Feeds) == 0 {
+		return nil
+	}
+	baseDomain := strings.TrimRight(strings.TrimSpace(packageClientURL), "/")
+	feeds := make([]ProfileFeed, 0, len(collected.Feeds))
+	for _, feed := range collected.Feeds {
+		baseURL := strings.TrimRight(strings.TrimSpace(feed.FeedBaseURL), "/")
+		if baseURL == "" && baseDomain != "" && endpoint.ValidFeedSegment(feed.Name) {
+			baseURL = baseDomain + "/" + collected.Organization.Slug + "/" + feed.Name
+		}
+		feeds = append(feeds, ProfileFeed{
+			ID:               feed.ID,
+			Name:             feed.Name,
+			ArtifactProtocol: strings.TrimSpace(feed.ArtifactProtocol),
+			FeedBaseURL:      baseURL,
+		})
+	}
+	return feeds
 }
 
 func validateApprovalURL(approvalURL string, apiURL string, allowInsecureLocalhost bool) error {
@@ -334,12 +391,13 @@ func SleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// DefaultDependencies are the real browser, clock, config directory and host name.
+// DefaultDependencies are the real browser, clock, config directory, host name, and OS keyring.
 func DefaultDependencies() Dependencies {
 	return Dependencies{
 		ConfigDir:   os.UserConfigDir,
 		Hostname:    os.Hostname,
 		OpenBrowser: OpenBrowser,
+		SecretStore: keystore.Default(),
 		Sleep:       SleepContext,
 		Now:         time.Now,
 	}
