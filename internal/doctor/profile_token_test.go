@@ -23,7 +23,7 @@ type profileFixture struct {
 }
 
 func savedProfile(organization string) login.Profile {
-	return login.Profile{PackageClientURL: "https://pkg.packagemaze.com", Organization: organization, Token: "pm_" + organization + "_secret", ExpiresAt: profileNow.Add(time.Hour).Format(time.RFC3339)}
+	return login.Profile{PackageClientURL: "https://pkg.packagemaze.com", Organization: organization, ExpiresAt: profileNow.Add(time.Hour).Format(time.RFC3339)}
 }
 
 func profileConfigDir(t *testing.T, profiles map[string]login.Profile) profileFixture {
@@ -31,9 +31,7 @@ func profileConfigDir(t *testing.T, profiles map[string]login.Profile) profileFi
 	dir := t.TempDir()
 	store := keystore.NewMemoryStore()
 	for name, profile := range profiles {
-		secret := profile.Token
-		profile.Token = ""
-		if err := login.SaveProfileWithSecret(login.CredentialsPath(dir), name, profile, secret, store); err != nil {
+		if err := login.SaveProfileWithSecret(login.CredentialsPath(dir), name, profile, "pm_"+profile.Organization+"_secret", store); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -310,14 +308,14 @@ func TestDoctorTokenSentenceMatchesTheLookup(t *testing.T) {
 	}
 }
 
-func TestDoctorReadsLegacyPlaintextProfileWithoutWritingFilesOrKeyring(t *testing.T) {
+func TestDoctorIgnoresPlaintextTokenInCredentialsFileAndWritesNothing(t *testing.T) {
 	dir := t.TempDir()
 	path := login.CredentialsPath(dir)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	legacyJSON := `{"profiles":{"work":{"api_url":"https://api.packagemaze.com/v1","package_client_url":"https://pkg.packagemaze.com","organization":"acme","token":"pm_legacy_doctor_secret","token_id":"tok_old","expires_at":"2026-11-20T13:00:00Z"}}}`
-	if err := os.WriteFile(path, []byte(legacyJSON), 0o600); err != nil {
+	plaintextJSON := `{"profiles":{"work":{"api_url":"https://api.packagemaze.com/v1","package_client_url":"https://pkg.packagemaze.com","organization":"acme","token":"pm_plaintext_doctor_secret","token_id":"tok_old","expires_at":"2026-11-20T13:00:00Z"}}}`
+	if err := os.WriteFile(path, []byte(plaintextJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	store := keystore.NewMemoryStore()
@@ -326,12 +324,15 @@ func TestDoctorReadsLegacyPlaintextProfileWithoutWritingFilesOrKeyring(t *testin
 		configDir: func() (string, error) { return dir, nil },
 		store:     store,
 	}, prober)
-	requireCode(t, report, "read_token_ready", StatusPass)
-	if len(prober.requests) != 1 || prober.requests[0].Token != "pm_legacy_doctor_secret" {
-		t.Fatalf("requests = %#v", prober.requests)
+	failed := requireCode(t, report, "token_lookup_failed", StatusFail)
+	if !strings.Contains(failed.Summary, "holds no Token in the OS keyring") {
+		t.Fatalf("check = %#v", failed)
+	}
+	if len(prober.requests) != 0 {
+		t.Fatalf("doctor probed using plaintext disk token: %#v", prober.requests)
 	}
 	after, _ := os.ReadFile(path)
-	if string(after) != legacyJSON {
+	if string(after) != plaintextJSON {
 		t.Fatalf("maze doctor modified credentials.json: %s", after)
 	}
 	if _, err := store.Get(keystore.ProfileService, "work"); !errors.Is(err, keystore.ErrNotFound) {

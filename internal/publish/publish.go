@@ -1150,7 +1150,6 @@ func acquireToken(config Config, deps Dependencies) (string, error) {
 	source, err := tokensource.Resolve(tokensource.Lookup{
 		ConfigDir:        deps.ConfigDir,
 		Env:              env,
-		MigrateLegacy:    true,
 		Now:              func() time.Time { return dependencyNow(deps) },
 		PackageClientURL: config.PackageClientURL,
 		Profile:          config.Profile,

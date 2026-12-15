@@ -22,9 +22,7 @@ func savedProfiles(t *testing.T, profiles map[string]login.Profile) (func() (str
 	dir := t.TempDir()
 	store := keystore.NewMemoryStore()
 	for name, profile := range profiles {
-		secret := profile.Token
-		profile.Token = ""
-		if err := login.SaveProfileWithSecret(login.CredentialsPath(dir), name, profile, secret, store); err != nil {
+		if err := login.SaveProfileWithSecret(login.CredentialsPath(dir), name, profile, "pm_"+profile.Organization, store); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -32,7 +30,7 @@ func savedProfiles(t *testing.T, profiles map[string]login.Profile) (func() (str
 }
 
 func saved(organization string) login.Profile {
-	return login.Profile{PackageClientURL: packageClientURL, Organization: organization, Token: "pm_" + organization, ExpiresAt: now.Add(time.Hour).Format(time.RFC3339)}
+	return login.Profile{PackageClientURL: packageClientURL, Organization: organization, ExpiresAt: now.Add(time.Hour).Format(time.RFC3339)}
 }
 
 func env(values map[string]string) func(string) (string, bool) {
@@ -244,58 +242,34 @@ func TestResolveWithholdsTokenOnOtherDomainAndBindsLegacyEmptyPackageClientURL(t
 	}
 }
 
-func TestResolveMigratesLegacyPlaintextProfileOnlyWhenOptedIn(t *testing.T) {
+func TestResolveIgnoresPlaintextTokenInCredentialsFileAndNeverMutatesDisk(t *testing.T) {
 	dir := t.TempDir()
 	path := login.CredentialsPath(dir)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	legacyJSON := `{"profiles":{"acme":{"api_url":"https://api.packagemaze.com/v1","package_client_url":"https://pkg.packagemaze.com","organization":"acme","token":"pm_legacy_plaintext","token_id":"tok_old","expires_at":"2026-11-20T13:00:00Z"}}}`
-	if err := os.WriteFile(path, []byte(legacyJSON), 0o600); err != nil {
+	plaintextJSON := `{"profiles":{"acme":{"api_url":"https://api.packagemaze.com/v1","package_client_url":"https://pkg.packagemaze.com","organization":"acme","token":"pm_plaintext_ignored","token_id":"tok_old","expires_at":"2026-11-20T13:00:00Z"}}}`
+	if err := os.WriteFile(path, []byte(plaintextJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	store := keystore.NewMemoryStore()
 
-	// Read-only lookup (MigrateLegacy: false) returns the legacy token without modifying disk or keyring.
-	source, err := Resolve(Lookup{
+	_, err := Resolve(Lookup{
 		Env:              env(nil),
 		TokenEnv:         "MAZE_TOKEN",
 		ConfigDir:        func() (string, error) { return dir, nil },
 		SecretStore:      store,
-		MigrateLegacy:    false,
 		PackageClientURL: packageClientURL,
 		Now:              func() time.Time { return now },
 	}, "acme")
-	if err != nil || source.Token != "pm_legacy_plaintext" {
-		t.Fatalf("read-only resolve = %+v, %v", source, err)
+	if err == nil || !strings.Contains(err.Error(), "holds no Token in the OS keyring") || !strings.Contains(err.Error(), "maze auth login --org acme --profile acme") {
+		t.Fatalf("err = %v", err)
 	}
-	afterReadOnly, _ := os.ReadFile(path)
-	if string(afterReadOnly) != legacyJSON {
-		t.Fatalf("read-only lookup mutated credentials.json: %s", afterReadOnly)
+	after, _ := os.ReadFile(path)
+	if string(after) != plaintextJSON {
+		t.Fatalf("Resolve mutated credentials.json: %s", after)
 	}
 	if _, err := store.Get(keystore.ProfileService, "acme"); !errors.Is(err, keystore.ErrNotFound) {
-		t.Fatalf("read-only lookup wrote to keyring: %v", err)
-	}
-
-	// Migrating lookup (MigrateLegacy: true) moves the secret into the OS keyring and scrubs disk.
-	source, err = Resolve(Lookup{
-		Env:              env(nil),
-		TokenEnv:         "MAZE_TOKEN",
-		ConfigDir:        func() (string, error) { return dir, nil },
-		SecretStore:      store,
-		MigrateLegacy:    true,
-		PackageClientURL: packageClientURL,
-		Now:              func() time.Time { return now },
-	}, "acme")
-	if err != nil || source.Token != "pm_legacy_plaintext" {
-		t.Fatalf("migrating resolve = %+v, %v", source, err)
-	}
-	afterMigrate, _ := os.ReadFile(path)
-	if strings.Contains(string(afterMigrate), "pm_legacy_plaintext") {
-		t.Fatalf("plaintext secret remained on disk after migration: %s", afterMigrate)
-	}
-	stored, err := store.Get(keystore.ProfileService, "acme")
-	if err != nil || stored != "pm_legacy_plaintext" {
-		t.Fatalf("keyring secret after migration = %q, %v", stored, err)
+		t.Fatalf("Resolve wrote to OS keyring: %v", err)
 	}
 }

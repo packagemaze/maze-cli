@@ -16,9 +16,7 @@ func profileDeps(t *testing.T, env map[string]string, profiles map[string]login.
 	configDir := t.TempDir()
 	store := keystore.NewMemoryStore()
 	for name, profile := range profiles {
-		secret := profile.Token
-		profile.Token = ""
-		if err := login.SaveProfileWithSecret(login.CredentialsPath(configDir), name, profile, secret, store); err != nil {
+		if err := login.SaveProfileWithSecret(login.CredentialsPath(configDir), name, profile, "pm_"+profile.Organization, store); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -34,7 +32,7 @@ func profileDeps(t *testing.T, env map[string]string, profiles map[string]login.
 }
 
 func publishProfile(organization string) login.Profile {
-	return login.Profile{PackageClientURL: DefaultPackageClientURL, Organization: organization, Token: "pm_" + organization, ExpiresAt: profileNow.Add(time.Hour).Format(time.RFC3339)}
+	return login.Profile{PackageClientURL: DefaultPackageClientURL, Organization: organization, ExpiresAt: profileNow.Add(time.Hour).Format(time.RFC3339)}
 }
 
 func TestPublishReadsTheTokenMazeAuthLoginSaved(t *testing.T) {

@@ -60,9 +60,6 @@ type Lookup struct {
 	ConfigDir func() (string, error)
 	// SecretStore resolves saved profile Tokens from the OS keyring.
 	SecretStore keystore.Store
-	// MigrateLegacy moves legacy plaintext Tokens from credentials.json into
-	// SecretStore on read. Read-only commands such as maze doctor leave this false.
-	MigrateLegacy bool
 	// PackageClientURL is the Package Client Domain the command talks to; a profile saved for another is a Problem.
 	PackageClientURL string
 	Now              func() time.Time
@@ -244,7 +241,7 @@ func fromProfile(name string, profile login.Profile, path string, lookup Lookup)
 			break
 		}
 	}
-	token, err := login.LoadProfileSecret(path, name, profile, lookup.SecretStore, lookup.MigrateLegacy && !otherDomain)
+	token, err := login.LoadProfileSecret(path, name, profile, lookup.SecretStore)
 	if err != nil {
 		return Source{}, err
 	}

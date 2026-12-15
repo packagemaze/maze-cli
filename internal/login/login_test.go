@@ -170,7 +170,7 @@ func TestLoginSavesTheApprovedTokenToTheOSKeyringAndVerifiesIt(t *testing.T) {
 		t.Fatalf("profile not saved: %s", content)
 	}
 	saved := file.Profiles["acme"]
-	if saved.PackageClientURL != "https://pkg.packagemaze.com" || saved.Organization != "acme" || saved.SecretBackend != SecretBackendKeyring || saved.Token != "" || saved.UserLogin != "alice" {
+	if saved.PackageClientURL != "https://pkg.packagemaze.com" || saved.Organization != "acme" || saved.SecretBackend != SecretBackendKeyring || saved.UserLogin != "alice" {
 		t.Fatalf("profile = %+v", saved)
 	}
 	stored, err := store.Get(keystore.ProfileService, "acme")
@@ -214,7 +214,7 @@ func TestLoginFailsClosedWithoutStartingFlowWhenKeyringUnavailable(t *testing.T)
 	}
 }
 
-func TestLoginKeepsOtherProfilesAndStripsPlaintextTokens(t *testing.T) {
+func TestLoginKeepsOtherProfilesAndDeletesKeyringEntriesOnLogout(t *testing.T) {
 	dir := t.TempDir()
 	path := CredentialsPath(dir)
 	store := keystore.NewMemoryStore()
@@ -233,14 +233,6 @@ func TestLoginKeepsOtherProfilesAndStripsPlaintextTokens(t *testing.T) {
 	}
 	if got, err := store.Get(keystore.ProfileService, "acme"); err != nil || got != secret {
 		t.Fatalf("acme secret = %q, %v", got, err)
-	}
-	// SaveProfile strips any Token field directly.
-	if err := SaveProfile(path, "stripped", Profile{Organization: "acme", Token: "pm_should_never_persist"}); err != nil {
-		t.Fatal(err)
-	}
-	content, _ = os.ReadFile(path)
-	if strings.Contains(string(content), "pm_should_never_persist") {
-		t.Fatal("SaveProfile wrote plaintext Token to disk")
 	}
 	// DeleteProfileWithSecret removes both profile and unshared PyPI keyring entry.
 	if _, err := DeleteProfileWithSecret(path, "acme", store); err != nil {
@@ -720,10 +712,10 @@ func TestLoginClientRedactsAndSanitizesTransportErrors(t *testing.T) {
 
 func TestSaveProfileRejectsInvalidProfileAndOrganization(t *testing.T) {
 	path := CredentialsPath(t.TempDir())
-	if err := SaveProfile(path, "../escape", Profile{Organization: "acme", Token: secret}); err == nil {
+	if err := SaveProfile(path, "../escape", Profile{Organization: "acme"}); err == nil {
 		t.Fatal("expected invalid profile name to be rejected")
 	}
-	if err := SaveProfile(path, "acme", Profile{Organization: "../other", Token: secret}); err == nil {
+	if err := SaveProfile(path, "acme", Profile{Organization: "../other"}); err == nil {
 		t.Fatal("expected invalid organization slug to be rejected")
 	}
 }

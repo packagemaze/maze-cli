@@ -153,7 +153,6 @@ func resolveSavedProfileToken(flags profileLookupFlags, deps auth.Dependencies) 
 	source, err := tokensource.Resolve(tokensource.Lookup{
 		ConfigDir:        deps.ConfigDir,
 		Env:              env,
-		MigrateLegacy:    true,
 		Now:              now,
 		PackageClientURL: packageClientURL,
 		Profile:          flags.Profile,
