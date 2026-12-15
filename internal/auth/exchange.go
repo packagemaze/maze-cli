@@ -18,6 +18,7 @@ import (
 	"github.com/packagemaze/maze-cli/internal/ci"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
 	"github.com/packagemaze/maze-cli/internal/identity"
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/output"
 )
 
@@ -65,7 +66,9 @@ type Config struct {
 
 type Dependencies struct {
 	// ConfigDir finds the saved maze auth login profiles; nil reads none, which keeps tests off a developer's own.
-	ConfigDir     func() (string, error)
+	ConfigDir func() (string, error)
+	// SecretStore stores and reads saved profile Tokens in the OS keyring.
+	SecretStore   keystore.Store
 	Env           ci.LookupEnv
 	Stdin         io.Reader
 	HTTPClient    *http.Client
@@ -700,6 +703,7 @@ func fallback(value string, defaultValue string) string {
 func DefaultDependencies() Dependencies {
 	return Dependencies{
 		ConfigDir:     os.UserConfigDir,
+		SecretStore:   keystore.Default(),
 		Env:           ci.DefaultLookupEnv,
 		Stdin:         os.Stdin,
 		LookPath:      ci.DefaultLookPath,

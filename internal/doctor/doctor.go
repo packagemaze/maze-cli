@@ -11,6 +11,7 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/ci"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
 )
@@ -37,11 +38,12 @@ type Config struct {
 }
 
 type Dependencies struct {
-	ConfigDir  func() (string, error)
-	Env        ci.LookupEnv
-	HTTPClient *http.Client
-	Now        func() time.Time
-	Prober     Prober
+	ConfigDir   func() (string, error)
+	Env         ci.LookupEnv
+	HTTPClient  *http.Client
+	Now         func() time.Time
+	Prober      Prober
+	SecretStore keystore.Store
 }
 
 // ResolvedConfig carries the Tokens for redaction only; they are never written

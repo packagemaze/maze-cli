@@ -19,7 +19,7 @@ func newLoginCommand(deps auth.Dependencies, loginDeps login.Dependencies) *cobr
 		Use:   "login",
 		Short: "Get a PackageMaze Token for this machine by approving it in your browser",
 		Long: "Ask PackageMaze for a Token, open the approval page in your browser, and wait while you approve it there. " +
-			"The Token is saved to a profile in your user config directory and verified; it is never printed.\n\n" +
+			"The Token Secret is saved in your OS keyring (never in plaintext on disk), non-secret profile metadata is saved in your user config directory, and the Token is verified; it is never printed.\n\n" +
 			"For a person's machine only. CI jobs and sandboxes sign in with maze auth exchange-oidc instead.",
 		Example: "  maze auth login --org your-org\n" +
 			"  maze auth login --org your-org --feed npm --feed pypi --purpose publish --profile release",
@@ -49,8 +49,21 @@ func newLoginCommand(deps auth.Dependencies, loginDeps login.Dependencies) *cobr
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Token for Organization %s saved to profile %s and verified.\n", organizationLabel(result.Organization), servertext.Line(result.Profile))
-			return err
+			keyringSuffix := ""
+			if strings.TrimSpace(result.KeyringName) != "" {
+				keyringSuffix = fmt.Sprintf(" in %s", servertext.Line(result.KeyringName))
+			}
+			if _, err := fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"Token for Organization %s saved to profile %s%s and verified.\n",
+				organizationLabel(result.Organization),
+				servertext.Line(result.Profile),
+				keyringSuffix,
+			); err != nil {
+				return err
+			}
+			printLoginNextSteps(cmd.ErrOrStderr(), result)
+			return nil
 		},
 	}
 	flags := command.Flags()
@@ -84,4 +97,25 @@ func firstSet(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func printLoginNextSteps(stderr interface{ Write([]byte) (int, error) }, result login.Result) {
+	if stderr == nil {
+		return
+	}
+	slug := servertext.Line(result.Organization.Slug)
+	hasPyPI := false
+	for _, feed := range result.Feeds {
+		if strings.EqualFold(feed.ArtifactProtocol, "pypi") && feed.FeedBaseURL != "" {
+			hasPyPI = true
+			break
+		}
+	}
+	if hasPyPI && result.NativePyPIKeyring {
+		_, _ = fmt.Fprintln(stderr, "PyPI Feed credentials were saved to your OS keyring for native pip and uv keyring support.")
+	} else if !result.NativePyPIKeyring {
+		_, _ = fmt.Fprintln(stderr, "Note: this keyring stores the Token in memory only (cleared on logout or reboot) and is not read by Python's keyring.")
+	}
+	_, _ = fmt.Fprintf(stderr, "For npm, Yarn, or pnpm (${MAZE_TOKEN}), load the Token into your shell:\n  eval \"$(maze auth env --org %s)\"\n", slug)
+	_, _ = fmt.Fprintf(stderr, "For a pnpm user-level tokenHelper script, read the raw Token with:\n  maze auth token --org %s\n", slug)
 }

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/packagemaze/maze-cli/internal/keystore"
 )
 
 const secret = "pm_test_secret_never_printed"
@@ -65,7 +67,7 @@ func pending(w http.ResponseWriter) {
 }
 
 func collected(w http.ResponseWriter) {
-	_, _ = w.Write([]byte(`{"status":"collected","token_secret":"` + secret + `","token_id":"tok_1","token_name":"maze CLI on laptop","access":"read","feed_selection":{"kind":"selected","feed_ids":["feed_npm"]},"feeds":[{"id":"feed_npm","name":"npm"}],"expires_at":"2027-05-19T10:00:00Z","organization":{"id":"org_1","name":"Acme","slug":"acme"}}`))
+	_, _ = w.Write([]byte(`{"status":"collected","token_secret":"` + secret + `","token_id":"tok_1","token_name":"maze CLI on laptop","user_login":"alice","access":"read","feed_selection":{"kind":"selected","feed_ids":["feed_npm"]},"feeds":[{"id":"feed_npm","name":"npm","artifact_protocol":"npm","feed_base_url":"https://pkg.packagemaze.com/acme/npm"}],"expires_at":"2027-05-19T10:00:00Z","organization":{"id":"org_1","name":"Acme","slug":"acme"}}`))
 }
 
 func refusal(status int, code string) func(http.ResponseWriter) {
@@ -84,11 +86,18 @@ func refusalAfter(status int, code string, retryAfter string) func(http.Response
 
 func run(t *testing.T, fake *fakeServer, config Config) (Result, string, string, error) {
 	t.Helper()
-	return runWith(t, context.Background(), fake, config, func(context.Context, time.Duration) error { return nil })
+	result, configDir, _, stderr, err := runWithStore(t, context.Background(), fake, config, keystore.NewMemoryStore(), func(context.Context, time.Duration) error { return nil })
+	return result, configDir, stderr, err
 }
 
 // runWith starts the clock ten minutes before the request expires; each sleep advances it.
 func runWith(t *testing.T, ctx context.Context, fake *fakeServer, config Config, sleep func(context.Context, time.Duration) error) (Result, string, string, error) {
+	t.Helper()
+	result, configDir, _, stderr, err := runWithStore(t, ctx, fake, config, keystore.NewMemoryStore(), sleep)
+	return result, configDir, stderr, err
+}
+
+func runWithStore(t *testing.T, ctx context.Context, fake *fakeServer, config Config, store keystore.Store, sleep func(context.Context, time.Duration) error) (Result, string, keystore.Store, string, error) {
 	t.Helper()
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	server := httptest.NewServer(fake.handler(t))
@@ -102,6 +111,7 @@ func runWith(t *testing.T, ctx context.Context, fake *fakeServer, config Config,
 		HTTPClient:  server.Client(),
 		Hostname:    func() (string, error) { return "laptop", nil },
 		OpenBrowser: func(url string) error { opened = url; return nil },
+		SecretStore: store,
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			now = now.Add(d)
 			return sleep(ctx, d)
@@ -115,12 +125,13 @@ func runWith(t *testing.T, ctx context.Context, fake *fakeServer, config Config,
 	if opened != "" && !strings.Contains(stderr.String(), opened) {
 		t.Fatalf("the approval URL was opened but not printed: %q", stderr.String())
 	}
-	return result, configDir, stderr.String(), err
+	return result, configDir, store, stderr.String(), err
 }
 
-func TestLoginSavesTheApprovedTokenToAProfileAndVerifiesIt(t *testing.T) {
+func TestLoginSavesTheApprovedTokenToTheOSKeyringAndVerifiesIt(t *testing.T) {
 	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){pending, pending, collected}}
-	result, configDir, stderr, err := run(t, fake, Config{Organization: "acme", Feeds: []string{"acme/npm"}, PackageClientURL: "https://pkg.packagemaze.com"})
+	store := keystore.NewMemoryStore()
+	result, configDir, _, stderr, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme", Feeds: []string{"acme/npm"}, PackageClientURL: "https://pkg.packagemaze.com"}, store, func(context.Context, time.Duration) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +147,7 @@ func TestLoginSavesTheApprovedTokenToAProfileAndVerifiesIt(t *testing.T) {
 	if fake.collects.Load() != 3 || fake.verified != "feed_npm" {
 		t.Fatalf("collects=%d verified=%q", fake.collects.Load(), fake.verified)
 	}
-	if result.Profile != "acme" || result.Organization.Name != "Acme" {
+	if result.Profile != "acme" || result.Organization.Name != "Acme" || result.UserLogin != "alice" || result.KeyringName != "memory" {
 		t.Fatalf("result: %+v", result)
 	}
 	if strings.Contains(stderr, secret) {
@@ -151,29 +162,122 @@ func TestLoginSavesTheApprovedTokenToAProfileAndVerifiesIt(t *testing.T) {
 		t.Fatalf("credentials file mode %v is readable by others", info.Mode().Perm())
 	}
 	content, _ := os.ReadFile(path)
+	if strings.Contains(string(content), secret) {
+		t.Fatalf("Token Secret was written to credentials.json in plaintext: %s", content)
+	}
 	var file credentialsFile
-	if err := json.Unmarshal(content, &file); err != nil || file.Profiles["acme"].Token != secret {
+	if err := json.Unmarshal(content, &file); err != nil {
 		t.Fatalf("profile not saved: %s", content)
 	}
-	if saved := file.Profiles["acme"]; saved.PackageClientURL != "https://pkg.packagemaze.com" || saved.Organization != "acme" {
+	saved := file.Profiles["acme"]
+	if saved.PackageClientURL != "https://pkg.packagemaze.com" || saved.Organization != "acme" || saved.SecretBackend != SecretBackendKeyring || saved.UserLogin != "alice" {
 		t.Fatalf("profile = %+v", saved)
+	}
+	stored, err := store.Get(keystore.ProfileService, "acme")
+	if err != nil || stored != secret {
+		t.Fatalf("keyring secret = %q, %v", stored, err)
 	}
 }
 
-func TestLoginKeepsOtherProfiles(t *testing.T) {
-	dir := t.TempDir()
-	path := CredentialsPath(dir)
-	if err := SaveProfile(path, "work", Profile{Organization: "work", Token: "pm_other"}); err != nil {
+func TestLoginSeedsPyPIKeyringEntriesForPyPIFeeds(t *testing.T) {
+	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){
+		func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"status":"collected","token_secret":"` + secret + `","token_id":"tok_2","token_name":"maze CLI on laptop","user_login":"alice","access":"read","feed_selection":{"kind":"all_current_and_future"},"feeds":[{"id":"feed_npm","name":"npm","artifact_protocol":"npm","feed_base_url":"https://pkg.packagemaze.com/acme/npm"},{"id":"feed_pypi","name":"pypi","artifact_protocol":"pypi","feed_base_url":"https://pkg.packagemaze.com/acme/pypi"}],"expires_at":"2027-05-19T10:00:00Z","organization":{"id":"org_1","name":"Acme","slug":"acme"}}`))
+		},
+	}}
+	store := keystore.NewMemoryStore()
+	result, configDir, _, _, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme", PackageClientURL: "https://pkg.packagemaze.com"}, store, func(context.Context, time.Duration) error { return nil })
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveProfile(path, "acme", Profile{Organization: "acme", Token: secret}); err != nil {
+	if !result.NativePyPIKeyring {
+		t.Fatal("expected NativePyPIKeyring=true for MemoryStore")
+	}
+	gotPyPI, err := store.Get("https://pkg.packagemaze.com/acme/pypi/simple/", keystore.PyPIKeyringAccount)
+	if err != nil || gotPyPI != secret {
+		t.Fatalf("PyPI keyring entry = %q, %v", gotPyPI, err)
+	}
+	content, _ := os.ReadFile(CredentialsPath(configDir))
+	if strings.Contains(string(content), secret) {
+		t.Fatal("Token Secret leaked into credentials.json")
+	}
+}
+
+type volatileKeyringStore struct {
+	*keystore.MemoryStore
+}
+
+func (volatileKeyringStore) Name() string             { return "Linux kernel keyring (in-memory)" }
+func (volatileKeyringStore) SupportsNativePyPI() bool { return false }
+
+func TestLoginSkipsPyPISeedingWhenKeyringLacksNativePyPISupport(t *testing.T) {
+	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){
+		func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"status":"collected","token_secret":"` + secret + `","token_id":"tok_3","token_name":"maze CLI on ssh","user_login":"alice","access":"read","feed_selection":{"kind":"all_current_and_future"},"feeds":[{"id":"feed_pypi","name":"pypi","artifact_protocol":"pypi","feed_base_url":"https://pkg.packagemaze.com/acme/pypi"}],"expires_at":"2027-05-19T10:00:00Z","organization":{"id":"org_1","name":"Acme","slug":"acme"}}`))
+		},
+	}}
+	store := volatileKeyringStore{MemoryStore: keystore.NewMemoryStore()}
+	result, _, _, _, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme", PackageClientURL: "https://pkg.packagemaze.com"}, store, func(context.Context, time.Duration) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NativePyPIKeyring {
+		t.Fatal("expected NativePyPIKeyring=false for non-PyPI-native keyring")
+	}
+	if got, err := store.Get(keystore.ProfileService, "acme"); err != nil || got != secret {
+		t.Fatalf("profile keyring entry = %q, %v", got, err)
+	}
+	if _, err := store.Get("https://pkg.packagemaze.com/acme/pypi/simple/", keystore.PyPIKeyringAccount); !errors.Is(err, keystore.ErrNotFound) {
+		t.Fatalf("PyPI keyring entry should not be seeded for non-PyPI-native keyring, got %v", err)
+	}
+}
+
+func TestLoginFailsClosedWithoutStartingFlowWhenKeyringUnavailable(t *testing.T) {
+	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){collected}}
+	_, configDir, _, _, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme"}, keystore.UnavailableStore{Reason: "headless SSH"}, func(context.Context, time.Duration) error { return nil })
+	if !errors.Is(err, keystore.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if fake.started.Organization != "" {
+		t.Fatalf("login started a remote flow despite unavailable keyring: %+v", fake.started)
+	}
+	if _, statErr := os.Stat(CredentialsPath(configDir)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("unavailable keyring still wrote credentials.json")
+	}
+}
+
+func TestLoginKeepsOtherProfilesAndDeletesKeyringEntriesOnLogout(t *testing.T) {
+	dir := t.TempDir()
+	path := CredentialsPath(dir)
+	store := keystore.NewMemoryStore()
+	if err := SaveProfileWithSecret(path, "work", Profile{Organization: "work"}, "pm_other", store); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveProfileWithSecret(path, "acme", Profile{Organization: "acme", Feeds: []ProfileFeed{{ID: "f1", Name: "pypi", ArtifactProtocol: "pypi", FeedBaseURL: "https://pkg.packagemaze.com/acme/pypi"}}}, secret, store); err != nil {
 		t.Fatal(err)
 	}
 	content, _ := os.ReadFile(path)
-	var file credentialsFile
-	_ = json.Unmarshal(content, &file)
-	if file.Profiles["work"].Token != "pm_other" || file.Profiles["acme"].Token != secret {
-		t.Fatalf("profiles: %s", content)
+	if strings.Contains(string(content), "pm_other") || strings.Contains(string(content), secret) {
+		t.Fatalf("plaintext secret reached credentials.json: %s", content)
+	}
+	if got, err := store.Get(keystore.ProfileService, "work"); err != nil || got != "pm_other" {
+		t.Fatalf("work secret = %q, %v", got, err)
+	}
+	if got, err := store.Get(keystore.ProfileService, "acme"); err != nil || got != secret {
+		t.Fatalf("acme secret = %q, %v", got, err)
+	}
+	// DeleteProfileWithSecret removes both profile and unshared PyPI keyring entry.
+	if _, err := DeleteProfileWithSecret(path, "acme", store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(keystore.ProfileService, "acme"); !errors.Is(err, keystore.ErrNotFound) {
+		t.Fatalf("acme secret still present after delete: %v", err)
+	}
+	if _, err := store.Get("https://pkg.packagemaze.com/acme/pypi/simple/", keystore.PyPIKeyringAccount); !errors.Is(err, keystore.ErrNotFound) {
+		t.Fatalf("acme PyPI secret still present after delete: %v", err)
+	}
+	if got, err := store.Get(keystore.ProfileService, "work"); err != nil || got != "pm_other" {
+		t.Fatalf("unrelated profile work affected by delete: %q, %v", got, err)
 	}
 }
 
@@ -510,6 +614,7 @@ func TestLoginRejectsUntrustedApprovalURL(t *testing.T) {
 				HTTPClient:  server.Client(),
 				Hostname:    func() (string, error) { return "laptop", nil },
 				OpenBrowser: func(string) error { opened = true; return nil },
+				SecretStore: keystore.NewMemoryStore(),
 				Now:         func() time.Time { return time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC) },
 				Stderr:      &stderr,
 			})
@@ -561,6 +666,7 @@ func TestLoginCapsServerPollIntervalAndFlowLifetime(t *testing.T) {
 		HTTPClient:  server.Client(),
 		Hostname:    func() (string, error) { return "laptop", nil },
 		OpenBrowser: func(string) error { return nil },
+		SecretStore: keystore.NewMemoryStore(),
 		Now:         func() time.Time { return now },
 		Sleep: func(_ context.Context, d time.Duration) error {
 			waits = append(waits, d)
@@ -638,10 +744,10 @@ func TestLoginClientRedactsAndSanitizesTransportErrors(t *testing.T) {
 
 func TestSaveProfileRejectsInvalidProfileAndOrganization(t *testing.T) {
 	path := CredentialsPath(t.TempDir())
-	if err := SaveProfile(path, "../escape", Profile{Organization: "acme", Token: secret}); err == nil {
+	if err := SaveProfile(path, "../escape", Profile{Organization: "acme"}); err == nil {
 		t.Fatal("expected invalid profile name to be rejected")
 	}
-	if err := SaveProfile(path, "acme", Profile{Organization: "../other", Token: secret}); err == nil {
+	if err := SaveProfile(path, "acme", Profile{Organization: "../other"}); err == nil {
 		t.Fatal("expected invalid organization slug to be rejected")
 	}
 }

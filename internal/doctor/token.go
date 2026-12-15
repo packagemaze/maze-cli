@@ -34,6 +34,7 @@ func lookUpTokens(config ResolvedConfig, feeds []FeedReport, deps Dependencies) 
 		Now:              now,
 		PackageClientURL: config.PackageClientURL,
 		Profile:          config.Profile,
+		SecretStore:      deps.SecretStore,
 		TokenEnv:         config.TokenEnv,
 	}, organizations)
 }

@@ -59,7 +59,17 @@ func newAuthCommand(deps auth.Dependencies) *cobra.Command {
 		Use:   "auth",
 		Short: "Work with PackageMaze authentication",
 	}
-	authCommand.AddCommand(newLoginCommand(deps, login.DefaultDependencies()))
+	loginDeps := login.DefaultDependencies()
+	if deps.ConfigDir != nil {
+		loginDeps.ConfigDir = deps.ConfigDir
+	}
+	if deps.SecretStore != nil {
+		loginDeps.SecretStore = deps.SecretStore
+	}
+	authCommand.AddCommand(newLoginCommand(deps, loginDeps))
+	authCommand.AddCommand(newAuthTokenCommand(deps))
+	authCommand.AddCommand(newAuthEnvCommand(deps))
+	authCommand.AddCommand(newAuthLogoutCommand(deps))
 	authCommand.AddCommand(newExchangeOIDCCommand(deps))
 	authCommand.AddCommand(newShowIdentityCommand(deps))
 	authCommand.AddCommand(newAuthExecCommand(deps, defaultExecDependencies()))
@@ -261,6 +271,9 @@ func newPublishCommand(authDeps auth.Dependencies, publishDeps publishcmd.Depend
 			if runDeps.ConfigDir == nil {
 				runDeps.ConfigDir = authDeps.ConfigDir
 			}
+			if runDeps.SecretStore == nil {
+				runDeps.SecretStore = authDeps.SecretStore
+			}
 			if runDeps.Env == nil {
 				runDeps.Env = auth.DefaultDependencies().Env
 			}
@@ -321,6 +334,9 @@ func newDoctorCommand(authDeps auth.Dependencies, doctorDeps doctor.Dependencies
 			}
 			if runDeps.ConfigDir == nil {
 				runDeps.ConfigDir = authDeps.ConfigDir
+			}
+			if runDeps.SecretStore == nil {
+				runDeps.SecretStore = authDeps.SecretStore
 			}
 			if runDeps.HTTPClient == nil {
 				runDeps.HTTPClient = authDeps.HTTPClient
