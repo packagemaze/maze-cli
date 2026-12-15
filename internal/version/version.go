@@ -5,7 +5,7 @@ import "fmt"
 const PackageMazeClientVersionHeader = "X-PackageMaze-Client-Version"
 
 var (
-	Version = "0.0.20"
+	Version = "0.0.21"
 	Commit  = "unknown"
 	Date    = "unknown"
 )
