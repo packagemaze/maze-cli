@@ -142,6 +142,7 @@ func (s *windowsCredentialStore) readTarget(target string) (string, string, erro
 		raw := unsafe.Slice(cred.CredentialBlob, cred.CredentialBlobSize)
 		blob = make([]byte, len(raw))
 		copy(blob, raw)
+		defer clear(blob)
 	}
 	user := utf16PtrToString(cred.UserName)
 	return user, decodeWindowsCredentialBlob(blob), nil
@@ -161,6 +162,10 @@ func (s *windowsCredentialStore) writeTarget(target, account, secret string) err
 		return err
 	}
 	blob := encodeWindowsCredentialBlob(secret)
+	defer clear(blob)
+	if len(blob) > winMaxCredentialBlobBytes {
+		return fmt.Errorf("secret exceeds Windows Credential Manager %d-byte limit", winMaxCredentialBlobBytes)
+	}
 	var blobPtr *byte
 	if len(blob) > 0 {
 		blobPtr = &blob[0]

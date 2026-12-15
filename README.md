@@ -32,11 +32,13 @@ maze publish dist/* --feed <organization>/<feed>
 `maze doctor` diagnoses a repository's PackageMaze setup without changing it.
 `maze auth login` gets a person's machine a Token: it opens PackageMaze in the
 browser, waits while you approve the request there, saves the Token Secret in
-your OS keyring (macOS Keychain, Windows Credential Manager, or Linux Secret
-Service — never in plaintext on disk), saves non-secret profile metadata in
-your user config directory (`packagemaze/credentials.json`, mode 0600), seeds
-native Python keyring entries for any PyPI Feeds on the Token, and verifies it.
-It fails closed when no OS keyring is available and never prints the Token.
+your OS keyring (macOS Keychain, Windows Credential Manager, Linux Secret
+Service over D-Bus, or the in-memory Linux kernel keyring when headless — never
+in plaintext on disk), saves non-secret profile metadata in your user config
+directory (`packagemaze/credentials.json`, mode 0600), seeds native Python
+keyring entries for any PyPI Feeds on the Token when using a desktop keyring,
+and verifies it. It fails closed when no OS keyring is available and never
+prints the Token.
 `maze auth env` prints shell export commands (`eval "$(maze auth env --org
 <organization>)"`) so `npm`, Yarn, and `pnpm` can read `${MAZE_TOKEN}` without
 plaintext credentials on disk; `maze auth token` prints the raw Token Secret

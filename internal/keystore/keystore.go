@@ -1,16 +1,19 @@
 // Package keystore stores PackageMaze Token Secrets in the operating system's
-// native credential store (macOS Keychain, Windows Credential Manager, or Linux
-// Secret Service). Secrets are never written to plaintext files on disk; when no
-// OS keyring is available, operations fail closed with ErrUnavailable.
+// native credential store (macOS Keychain, Windows Credential Manager, Linux
+// Secret Service over D-Bus, or the in-memory Linux kernel keyring when
+// headless). Secrets are never written to plaintext files on disk; when no OS
+// keyring is available, operations fail closed with ErrUnavailable.
 package keystore
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -20,6 +23,8 @@ const (
 	// PyPIKeyringAccount is the username pip, uv, and Poetry look up when using
 	// Python's keyring library against a PackageMaze PyPI Feed.
 	PyPIKeyringAccount = "__token__"
+
+	defaultKeyringTimeout = 10 * time.Second
 )
 
 var (
@@ -28,8 +33,13 @@ var (
 	ErrNotFound = errors.New("secret not found in OS keyring")
 
 	// ErrUnavailable means no unlocked OS keyring is available in this session
-	// (for example, a headless SSH session or container without D-Bus).
+	// (for example, a headless container without D-Bus or keyctl).
 	ErrUnavailable = errors.New("OS keyring is unavailable")
+
+	// ErrTimeout means the OS keyring did not respond before the per-call
+	// deadline (for example, a blocked unlock dialog in a non-TTY subprocess or
+	// an unresponsive keyring daemon). Timeout errors also match ErrUnavailable.
+	ErrTimeout = errors.New("OS keyring timed out")
 )
 
 // Store reads, writes, and deletes secrets in an OS-native credential store.
@@ -38,6 +48,51 @@ type Store interface {
 	Set(service, account, secret string) error
 	Get(service, account string) (string, error)
 	Delete(service, account string) error
+}
+
+type nativePyPICapable interface {
+	SupportsNativePyPI() bool
+}
+
+// SupportsNativePyPI reports whether store persists secrets in an OS keyring
+// that Python's keyring library (pip and uv) reads natively.
+func SupportsNativePyPI(store Store) bool {
+	if store == nil {
+		return false
+	}
+	if capable, ok := store.(nativePyPICapable); ok {
+		return capable.SupportsNativePyPI()
+	}
+	return true
+}
+
+func timeoutError(timeout time.Duration) error {
+	return fmt.Errorf("%w: %w after %s; unlock your keyring or set MAZE_TOKEN", ErrUnavailable, ErrTimeout, timeout)
+}
+
+// timeoutLatch short-circuits repeated keyring calls in a single invocation
+// after the first timeout so a wedged keyring does not stall multiple times.
+type timeoutLatch struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (l *timeoutLatch) check() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.err
+}
+
+func (l *timeoutLatch) record(err error) error {
+	if errors.Is(err, ErrTimeout) {
+		l.mu.Lock()
+		if l.err == nil {
+			l.err = err
+		}
+		err = l.err
+		l.mu.Unlock()
+	}
+	return err
 }
 
 // PyPIKeyringService returns the canonical Simple index URL that pip and uv
@@ -90,14 +145,15 @@ func containsControl(value string) bool {
 // real OS binaries or touching developer machine credentials.
 type commandRunner struct {
 	lookPath func(file string) (string, error)
-	run      func(name string, args []string, stdin string) (stdout string, stderr string, exitCode int, err error)
+	run      func(ctx context.Context, name string, args []string, stdin string) (stdout string, stderr string, exitCode int, err error)
 }
 
 func osCommandRunner() commandRunner {
 	return commandRunner{
 		lookPath: exec.LookPath,
-		run: func(name string, args []string, stdin string) (string, string, int, error) {
-			cmd := exec.Command(name, args...)
+		run: func(ctx context.Context, name string, args []string, stdin string) (string, string, int, error) {
+			cmd := exec.CommandContext(ctx, name, args...)
+			cmd.WaitDelay = 500 * time.Millisecond
 			if stdin != "" {
 				cmd.Stdin = strings.NewReader(stdin)
 			}
@@ -107,6 +163,9 @@ func osCommandRunner() commandRunner {
 			err := cmd.Run()
 			exitCode := 0
 			if err != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return outBuf.String(), errBuf.String(), -1, context.DeadlineExceeded
+				}
 				var exitErr *exec.ExitError
 				if errors.As(err, &exitErr) {
 					exitCode = exitErr.ExitCode()

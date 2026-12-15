@@ -111,8 +111,10 @@ func printLoginNextSteps(stderr interface{ Write([]byte) (int, error) }, result 
 			break
 		}
 	}
-	if hasPyPI {
+	if hasPyPI && result.NativePyPIKeyring {
 		_, _ = fmt.Fprintln(stderr, "PyPI Feed credentials were saved to your OS keyring for native pip and uv keyring support.")
+	} else if !result.NativePyPIKeyring {
+		_, _ = fmt.Fprintln(stderr, "Note: this keyring stores the Token in memory only (cleared on logout or reboot) and is not read by Python's keyring.")
 	}
 	_, _ = fmt.Fprintf(stderr, "For npm, Yarn, or pnpm (${MAZE_TOKEN}), load the Token into your shell:\n  eval \"$(maze auth env --org %s)\"\n", slug)
 	_, _ = fmt.Fprintf(stderr, "For a pnpm user-level tokenHelper script, read the raw Token with:\n  maze auth token --org %s\n", slug)

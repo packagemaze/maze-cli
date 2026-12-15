@@ -52,12 +52,13 @@ type Dependencies struct {
 }
 
 type Result struct {
-	Organization Organization
-	Profile      string
-	Path         string
-	UserLogin    string
-	Feeds        []ProfileFeed
-	KeyringName  string
+	Organization      Organization
+	Profile           string
+	Path              string
+	UserLogin         string
+	Feeds             []ProfileFeed
+	KeyringName       string
+	NativePyPIKeyring bool
 }
 
 // Run starts the request, waits for the person's decision and saves the Token
@@ -110,12 +111,13 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Result, error) 
 		}
 	}
 	return Result{
-		Organization: collected.Organization,
-		Profile:      profile,
-		Path:         path,
-		UserLogin:    saved.UserLogin,
-		Feeds:        feeds,
-		KeyringName:  deps.SecretStore.Name(),
+		Organization:      collected.Organization,
+		Profile:           profile,
+		Path:              path,
+		UserLogin:         saved.UserLogin,
+		Feeds:             feeds,
+		KeyringName:       deps.SecretStore.Name(),
+		NativePyPIKeyring: keystore.SupportsNativePyPI(deps.SecretStore),
 	}, nil
 }
 

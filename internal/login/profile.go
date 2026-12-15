@@ -87,22 +87,24 @@ func SaveProfileWithSecret(path string, name string, profile Profile, secret str
 		return err
 	}
 	storedPyPI := make([]string, 0, len(profile.Feeds))
-	for _, feed := range profile.Feeds {
-		if !strings.EqualFold(strings.TrimSpace(feed.ArtifactProtocol), "pypi") {
-			continue
-		}
-		service := keystore.PyPIKeyringService(feed.FeedBaseURL)
-		if service == "" {
-			continue
-		}
-		if err := store.Set(service, keystore.PyPIKeyringAccount, token); err != nil {
-			_ = store.Delete(keystore.ProfileService, name)
-			for _, prev := range storedPyPI {
-				_ = store.Delete(prev, keystore.PyPIKeyringAccount)
+	if keystore.SupportsNativePyPI(store) {
+		for _, feed := range profile.Feeds {
+			if !strings.EqualFold(strings.TrimSpace(feed.ArtifactProtocol), "pypi") {
+				continue
 			}
-			return err
+			service := keystore.PyPIKeyringService(feed.FeedBaseURL)
+			if service == "" {
+				continue
+			}
+			if err := store.Set(service, keystore.PyPIKeyringAccount, token); err != nil {
+				_ = store.Delete(keystore.ProfileService, name)
+				for _, prev := range storedPyPI {
+					_ = store.Delete(prev, keystore.PyPIKeyringAccount)
+				}
+				return err
+			}
+			storedPyPI = append(storedPyPI, service)
 		}
-		storedPyPI = append(storedPyPI, service)
 	}
 	profile.SecretBackend = SecretBackendKeyring
 	if err := SaveProfile(path, name, profile); err != nil {

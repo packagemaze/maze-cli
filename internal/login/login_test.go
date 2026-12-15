@@ -186,9 +186,12 @@ func TestLoginSeedsPyPIKeyringEntriesForPyPIFeeds(t *testing.T) {
 		},
 	}}
 	store := keystore.NewMemoryStore()
-	_, configDir, _, _, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme", PackageClientURL: "https://pkg.packagemaze.com"}, store, func(context.Context, time.Duration) error { return nil })
+	result, configDir, _, _, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme", PackageClientURL: "https://pkg.packagemaze.com"}, store, func(context.Context, time.Duration) error { return nil })
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !result.NativePyPIKeyring {
+		t.Fatal("expected NativePyPIKeyring=true for MemoryStore")
 	}
 	gotPyPI, err := store.Get("https://pkg.packagemaze.com/acme/pypi/simple/", keystore.PyPIKeyringAccount)
 	if err != nil || gotPyPI != secret {
@@ -197,6 +200,35 @@ func TestLoginSeedsPyPIKeyringEntriesForPyPIFeeds(t *testing.T) {
 	content, _ := os.ReadFile(CredentialsPath(configDir))
 	if strings.Contains(string(content), secret) {
 		t.Fatal("Token Secret leaked into credentials.json")
+	}
+}
+
+type volatileKeyringStore struct {
+	*keystore.MemoryStore
+}
+
+func (volatileKeyringStore) Name() string             { return "Linux kernel keyring (in-memory)" }
+func (volatileKeyringStore) SupportsNativePyPI() bool { return false }
+
+func TestLoginSkipsPyPISeedingWhenKeyringLacksNativePyPISupport(t *testing.T) {
+	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){
+		func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"status":"collected","token_secret":"` + secret + `","token_id":"tok_3","token_name":"maze CLI on ssh","user_login":"alice","access":"read","feed_selection":{"kind":"all_current_and_future"},"feeds":[{"id":"feed_pypi","name":"pypi","artifact_protocol":"pypi","feed_base_url":"https://pkg.packagemaze.com/acme/pypi"}],"expires_at":"2027-05-19T10:00:00Z","organization":{"id":"org_1","name":"Acme","slug":"acme"}}`))
+		},
+	}}
+	store := volatileKeyringStore{MemoryStore: keystore.NewMemoryStore()}
+	result, _, _, _, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme", PackageClientURL: "https://pkg.packagemaze.com"}, store, func(context.Context, time.Duration) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NativePyPIKeyring {
+		t.Fatal("expected NativePyPIKeyring=false for non-PyPI-native keyring")
+	}
+	if got, err := store.Get(keystore.ProfileService, "acme"); err != nil || got != secret {
+		t.Fatalf("profile keyring entry = %q, %v", got, err)
+	}
+	if _, err := store.Get("https://pkg.packagemaze.com/acme/pypi/simple/", keystore.PyPIKeyringAccount); !errors.Is(err, keystore.ErrNotFound) {
+		t.Fatalf("PyPI keyring entry should not be seeded for non-PyPI-native keyring, got %v", err)
 	}
 }
 
