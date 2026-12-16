@@ -349,12 +349,14 @@ func waitForApproval(ctx context.Context, client Client, started Started, deps D
 	}
 }
 
+// ErrExpired reports that a Token request expired before approval was collected.
+var ErrExpired = errors.New("the Token request expired before maze received a Token; run maze auth login again")
+
 func expired(last error) error {
-	const message = "the Token request expired before maze received a Token; run maze auth login again"
 	if last == nil {
-		return errors.New(message)
+		return ErrExpired
 	}
-	return fmt.Errorf("%s (last answer: %w)", message, last)
+	return fmt.Errorf("%w (last answer: %w)", ErrExpired, last)
 }
 
 // retryableCollect is a collect worth repeating: no readable answer, token_flow_retry, throttling

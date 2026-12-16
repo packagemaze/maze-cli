@@ -293,6 +293,14 @@ func problems(name string, profile login.Profile, lookup Lookup) []*ProfileProbl
 // ciVariables mark CI platforms maze has no identity-token support for; ci.DetectProvider covers the rest.
 var ciVariables = []string{"JENKINS_URL", "TF_BUILD", "BUILDKITE", "GITLAB_CI", "TEAMCITY_VERSION", "BITBUCKET_BUILD_NUMBER", "CODEBUILD_BUILD_ID"}
 
+// InCI reports whether the environment indicates a CI job rather than an interactive person's machine.
+func InCI(env ci.LookupEnv) bool {
+	if env == nil {
+		env = ci.DefaultLookupEnv
+	}
+	return inCI(env)
+}
+
 // inCI is true on a detected CI platform, where detection itself fails, or wherever a CI variable is set.
 func inCI(env ci.LookupEnv) bool {
 	if value, ok := env("CI"); ok {
