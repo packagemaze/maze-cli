@@ -18,6 +18,7 @@ explains how to give an agent direct access to PackageMaze.
 The implemented commands are:
 
 ```sh
+maze init
 maze doctor
 maze auth login --org <organization>
 maze auth token --org <organization>
@@ -29,6 +30,11 @@ maze auth show-identity
 maze publish dist/* --feed <organization>/<feed>
 ```
 
+`maze init` walks a person's machine through browser sign-in, Organization setup
+or selection, and Token approval, then stores the Token Secret in the OS keyring
+(never in plaintext on disk). It exits `0` on success, `2` when refused or
+blocked (including in CI, where jobs use `maze auth exchange-oidc` instead), and
+`75` when waiting for the browser times out.
 `maze doctor` diagnoses a repository's PackageMaze setup without changing it.
 `maze auth login` gets a person's machine a Token: it opens PackageMaze in the
 browser, waits while you approve the request there, saves the Token Secret in

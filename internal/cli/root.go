@@ -11,6 +11,7 @@ import (
 	"github.com/packagemaze/maze-cli/internal/doctor"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
 	"github.com/packagemaze/maze-cli/internal/identity"
+	"github.com/packagemaze/maze-cli/internal/initcmd"
 	"github.com/packagemaze/maze-cli/internal/login"
 	"github.com/packagemaze/maze-cli/internal/output"
 	publishcmd "github.com/packagemaze/maze-cli/internal/publish"
@@ -30,6 +31,10 @@ func NewRootCommandWithPublishDependencies(deps auth.Dependencies, publishDeps p
 }
 
 func NewRootCommandWithDependencies(deps auth.Dependencies, publishDeps publishcmd.Dependencies, doctorDeps doctor.Dependencies) *cobra.Command {
+	return NewRootCommandWithAllDependencies(deps, publishDeps, doctorDeps, initcmd.DefaultDependencies())
+}
+
+func NewRootCommandWithAllDependencies(deps auth.Dependencies, publishDeps publishcmd.Dependencies, doctorDeps doctor.Dependencies, initDeps initcmd.Dependencies) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "maze",
 		Short:         "PackageMaze command line interface",
@@ -37,6 +42,7 @@ func NewRootCommandWithDependencies(deps auth.Dependencies, publishDeps publishc
 		SilenceErrors: true,
 	}
 	root.AddCommand(newVersionCommand())
+	root.AddCommand(newInitCommand(deps, initDeps))
 	root.AddCommand(newAuthCommand(deps))
 	root.AddCommand(newPublishCommand(deps, publishDeps))
 	root.AddCommand(newDoctorCommand(deps, doctorDeps))
