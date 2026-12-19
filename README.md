@@ -650,17 +650,17 @@ printf '%s' "$OIDC_TOKEN" | maze auth exchange-oidc \
 
 ## Repository CI And Releases
 
-All builds for this repository run on GitHub Actions using Blacksmith runners.
+All builds for this repository run on standard GitHub-hosted Actions runners.
 
 [`.github/workflows/test.yml`](.github/workflows/test.yml) runs on every pull
 request and push to `main` with a native matrix over the officially supported
 platforms:
 
-- Linux (`blacksmith-4vcpu-ubuntu-2404`): `gofmt`, `go vet`, `go test ./...`,
+- Linux (`ubuntu-24.04`): `gofmt`, `go vet`, `go test ./...`,
   and a build plus `maze version` smoke test.
-- macOS (`blacksmith-6vcpu-macos-15`, Apple Silicon): `go vet`,
+- macOS (`macos-15`, Apple Silicon): `go vet`,
   `go test ./...`, build, and smoke test.
-- Windows (`blacksmith-4vcpu-windows-2025`): `go vet`, `go test ./...`, build,
+- Windows (`windows-2025`): `go vet`, `go test ./...`, build,
   and smoke test. Tests that drive the Linux-only bash release pipeline skip
   themselves on Windows.
 
@@ -686,8 +686,8 @@ manually from `main` with a `v*` `release_tag` input. The dispatched run fails
 if the tag already exists on a different commit; otherwise publishing the
 GitHub release creates the tag on the dispatched `main` commit.
 
-The only repository-side CI requirement is the Blacksmith GitHub app; the
-release workflow stores no long-lived credentials.
+The release workflow requires no external runner app and stores no long-lived
+credentials.
 
 ## Production Readiness
 
