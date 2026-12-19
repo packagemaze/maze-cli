@@ -19,7 +19,7 @@ func newLoginCommand(deps auth.Dependencies, loginDeps login.Dependencies) *cobr
 		Use:   "login",
 		Short: "Get a PackageMaze Token for this machine by approving it in your browser",
 		Long: "Ask PackageMaze for a Token, open the approval page in your browser, and wait while you approve it there. " +
-			"The Token Secret is saved in your OS keyring (never in plaintext on disk), non-secret profile metadata is saved in your user config directory, and the Token is verified; it is never printed.\n\n" +
+			"The Token Secret is saved in your OS keyring (never in plaintext on disk) and non-secret profile metadata is saved in your user config directory; it is never printed.\n\n" +
 			"For a person's machine only. CI jobs and sandboxes sign in with maze auth exchange-oidc instead.",
 		Example: "  maze auth login --org your-org\n" +
 			"  maze auth login --org your-org --feed npm --feed pypi --purpose publish --profile release",
@@ -55,7 +55,7 @@ func newLoginCommand(deps auth.Dependencies, loginDeps login.Dependencies) *cobr
 			}
 			if _, err := fmt.Fprintf(
 				cmd.OutOrStdout(),
-				"Token for Organization %s saved to profile %s%s and verified.\n",
+				"Token for Organization %s saved to profile %s%s.\n",
 				organizationLabel(result.Organization),
 				servertext.Line(result.Profile),
 				keyringSuffix,

@@ -16,6 +16,7 @@ func TestLine(t *testing.T) {
 		{"trimmed", "  paused \n", nil, "paused"},
 		{"blank", " \n\t ", nil, ""},
 		{"Token Secret shape", "use pm_abc-DEF_1 now", nil, "use [redacted] now"},
+		{"Token Secret ending in hyphen", "use pm_s2_abc-DEF- now", nil, "use [redacted] now"},
 		{"exact secret", "secret plain-value here", []string{" plain-value "}, "secret [redacted] here"},
 		{"empty secret ignored", "keep me", []string{"", "  "}, "keep me"},
 		{"line breaks and tabs", "a\nb\rc\td", nil, `a\nb\rc\td`},

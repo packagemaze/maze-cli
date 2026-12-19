@@ -106,7 +106,7 @@ func Exchange(ctx context.Context, config Config, deps Dependencies) (output.Res
 	if err != nil {
 		return output.Result{}, ResolvedConfig{}, err
 	}
-	oidcToken, provider, err := acquireIdentityToken(ctx, resolved, deps)
+	oidcToken, provider, mintedCircleCI, err := acquireIdentityToken(ctx, resolved, deps)
 	if err != nil {
 		return output.Result{}, ResolvedConfig{}, err
 	}
@@ -153,6 +153,25 @@ func Exchange(ctx context.Context, config Config, deps Dependencies) (output.Res
 		request.Feeds = resolved.Feeds
 	}
 	response, err := newRetrier(deps).exchange(ctx, exchanger, request)
+	if mintedCircleCI && resolved.Purpose == "publish" && isOIDCAssertionReplayed(err) {
+		sleep := deps.Sleep
+		if sleep == nil {
+			sleep = sleepContext
+		}
+		if sleepErr := sleep(ctx, circleCIPublishSpacing); sleepErr != nil {
+			return output.Result{}, ResolvedConfig{}, sleepErr
+		}
+		freshToken, mintErr := ci.RequestCircleCIToken(ctx, resolved.Audience, deps.LookPath, deps.CommandRunner)
+		if mintErr != nil {
+			return output.Result{}, ResolvedConfig{}, mintErr
+		}
+		if verifyErr := verifyIdentityTokenAudience(freshToken, resolved.Audience); verifyErr != nil {
+			return output.Result{}, ResolvedConfig{}, verifyErr
+		}
+		request.OIDCToken = freshToken
+		request.RetrySecret = newRetrySecret()
+		response, err = newRetrier(deps).exchange(ctx, exchanger, request)
+	}
 	if err != nil {
 		return output.Result{}, ResolvedConfig{}, err
 	}
@@ -409,7 +428,7 @@ func AcquireIdentityToken(ctx context.Context, config ResolvedConfig, deps Depen
 	if config.IdentityInjected {
 		return "", errors.New("the platform adds this identity token to requests, so maze cannot read it")
 	}
-	token, _, err := acquireIdentityToken(ctx, config, deps)
+	token, _, _, err := acquireIdentityToken(ctx, config, deps)
 	return token, err
 }
 
@@ -582,9 +601,9 @@ On GitHub Actions and CircleCI, maze requests the job's identity token itself. O
 // request names: the one the caller named, or the built-in platform whose own
 // mechanism maze used. A supplied or injected token names none, so its
 // issuer selects the provider.
-func acquireIdentityToken(ctx context.Context, config ResolvedConfig, deps Dependencies) (string, string, error) {
+func acquireIdentityToken(ctx context.Context, config ResolvedConfig, deps Dependencies) (string, string, bool, error) {
 	if config.IdentityInjected {
-		return "", "", nil
+		return "", "", false, nil
 	}
 	named := ""
 	if config.ProviderNamed {
@@ -592,45 +611,37 @@ func acquireIdentityToken(ctx context.Context, config ResolvedConfig, deps Depen
 	}
 	if config.OIDCTokenFile != "" {
 		token, err := ci.ReadTokenFile(config.OIDCTokenFile)
-		return token, named, err
+		return token, named, false, err
 	}
 	if config.OIDCTokenStdin {
 		token, err := ci.ReadTokenStdin(deps.Stdin)
-		return token, named, err
+		return token, named, false, err
 	}
 	env := lookupEnv(deps)
 	if config.ProviderValue == ci.ProviderGitHub {
 		token, err := requestGitHubToken(ctx, config, deps, env)
-		return token, string(ci.ProviderGitHub), err
+		return token, string(ci.ProviderGitHub), false, err
 	}
 	if token, _, ok := ci.ReadTokenEnv(env, identityTokenEnvNames(config.Config)...); ok {
-		return token, named, nil
+		return token, named, false, nil
 	}
 	if config.ProviderValue == ci.ProviderCircleCI {
-		token, err := requestCircleCIToken(ctx, config, deps)
-		return token, string(ci.ProviderCircleCI), err
+		token, err := ci.RequestCircleCIToken(ctx, config.Audience, deps.LookPath, deps.CommandRunner)
+		return token, string(ci.ProviderCircleCI), err == nil, err
 	}
-	return "", "", missingIdentityTokenError(config)
+	return "", "", false, missingIdentityTokenError(config)
 }
 
-// circleCIPublishSpacing separates a publish's CircleCI mint from every
-// earlier mint in the job. A CircleCI token carries no jti, so two mints for
-// one audience in the same second are the same token, and PackageMaze
-// publishes only with a token no earlier exchange used. A second after any
-// earlier mint returned, CircleCI issues the token with a later iat.
+// circleCIPublishSpacing separates a retry CircleCI mint from an earlier mint
+// in the same second. A CircleCI token carries no jti, so two mints for one
+// audience in the same second produce the same token; waiting one second when
+// PackageMaze reports oidc_assertion_replayed gets a token with a later iat
+// without penalizing the first publish exchange in a job.
 const circleCIPublishSpacing = time.Second
 
-func requestCircleCIToken(ctx context.Context, config ResolvedConfig, deps Dependencies) (string, error) {
-	if config.Purpose == "publish" {
-		sleep := deps.Sleep
-		if sleep == nil {
-			sleep = sleepContext
-		}
-		if err := sleep(ctx, circleCIPublishSpacing); err != nil {
-			return "", err
-		}
-	}
-	return ci.RequestCircleCIToken(ctx, config.Audience, deps.LookPath, deps.CommandRunner)
+func isOIDCAssertionReplayed(err error) bool {
+	var status *api.StatusError
+	return errors.As(err, &status) && status.Code == "oidc_assertion_replayed"
 }
 
 func requestGitHubToken(ctx context.Context, config ResolvedConfig, deps Dependencies, env ci.LookupEnv) (string, error) {

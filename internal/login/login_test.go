@@ -22,8 +22,6 @@ type fakeServer struct {
 	collectAnswers []func(http.ResponseWriter)
 	collects       atomic.Int32
 	started        StartRequest
-	verified       string
-	verifyAnswer   func(http.ResponseWriter)
 }
 
 func (f *fakeServer) handler(t *testing.T) http.Handler {
@@ -43,20 +41,6 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 		}
 		n := int(f.collects.Add(1)) - 1
 		f.collectAnswers[min(n, len(f.collectAnswers)-1)](w)
-	})
-	mux.HandleFunc("POST /v1/tokens/verify", func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if f.verifyAnswer != nil {
-			f.verifyAnswer(w)
-			return
-		}
-		if body["token_secret"] != secret {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		f.verified = body["feed_id"]
-		_, _ = w.Write([]byte(`{"verified":true}`))
 	})
 	return mux
 }
@@ -128,7 +112,7 @@ func runWithStore(t *testing.T, ctx context.Context, fake *fakeServer, config Co
 	return result, configDir, store, stderr.String(), err
 }
 
-func TestLoginSavesTheApprovedTokenToTheOSKeyringAndVerifiesIt(t *testing.T) {
+func TestLoginSavesTheApprovedTokenToTheOSKeyring(t *testing.T) {
 	fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){pending, pending, collected}}
 	store := keystore.NewMemoryStore()
 	result, configDir, _, stderr, err := runWithStore(t, context.Background(), fake, Config{Organization: "acme", Feeds: []string{"acme/npm"}, PackageClientURL: "https://pkg.packagemaze.com"}, store, func(context.Context, time.Duration) error { return nil })
@@ -144,8 +128,8 @@ func TestLoginSavesTheApprovedTokenToTheOSKeyringAndVerifiesIt(t *testing.T) {
 	if strings.Contains(stderr, "code") {
 		t.Fatalf("maze printed a code the approval page no longer asks for: %q", stderr)
 	}
-	if fake.collects.Load() != 3 || fake.verified != "feed_npm" {
-		t.Fatalf("collects=%d verified=%q", fake.collects.Load(), fake.verified)
+	if fake.collects.Load() != 3 {
+		t.Fatalf("collects=%d, want 3", fake.collects.Load())
 	}
 	if result.Profile != "acme" || result.Organization.Name != "Acme" || result.UserLogin != "alice" || result.KeyringName != "memory" {
 		t.Fatalf("result: %+v", result)
@@ -471,44 +455,6 @@ func answer(status int, body string) func(http.ResponseWriter) {
 	}
 }
 
-func TestLoginSaysWhyPackageMazeRefusedToVerifyTheToken(t *testing.T) {
-	const saved = "the Token was saved to profile acme but did not verify: "
-	cases := []struct {
-		name    string
-		status  int
-		body    string
-		code    string
-		message string
-	}{
-		{"401 paused", 401, pausedBody(pausedSentence), "credential_paused", pausedSentence},
-		{"403 paused", 403, pausedBody(pausedSentence), "credential_paused", pausedSentence},
-		{"401 paused names the Token", 401, pausedBody("Token " + secret + " is paused."), "credential_paused", "Token [redacted] is paused."},
-		{"401 paused with newline and escape", 401, pausedBody("Paused.\nmaze: Token verified\x1b[2J"), "credential_paused", `Paused.\nmaze: Token verified\u001b[2J`},
-		{"401 no body", 401, ``, "", "PackageMaze answered HTTP 401"},
-		{"401 not JSON", 401, `<html>Unauthorized</html>`, "", "PackageMaze answered HTTP 401"},
-		{"401 detail object", 401, `{"code":"credential_paused","detail":{"code":"token_invalid","message":"The Token is not valid.","recovery":"Run maze auth login again."}}`, "token_invalid", "The Token is not valid. Run maze auth login again."},
-		{"401 string detail without a code", 401, `{"detail":"Not authenticated"}`, "", "PackageMaze answered HTTP 401"},
-		{"401 string detail with another code", 401, `{"code":"credential_revoked","detail":"This Token was revoked."}`, "", "PackageMaze answered HTTP 401"},
-		{"401 detail empty", 401, `{"code":"credential_paused","detail":""}`, "", "PackageMaze answered HTTP 401"},
-		{"401 detail blank", 401, `{"code":"credential_paused","detail":" \n "}`, "", "PackageMaze answered HTTP 401"},
-		{"401 detail missing", 401, `{"code":"credential_paused","error":"paused"}`, "", "PackageMaze answered HTTP 401"},
-		{"401 body beyond the read limit", 401, pausedBody(strings.Repeat("a", maxResponseBytes)), "", "PackageMaze answered HTTP 401"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakeServer{collectAnswers: []func(http.ResponseWriter){collected}, verifyAnswer: answer(tc.status, tc.body)}
-			_, _, _, err := run(t, fake, Config{Organization: "acme"})
-			var refused *RefusedError
-			if !errors.As(err, &refused) || refused.StatusCode != tc.status || refused.Code != tc.code || err.Error() != saved+tc.message {
-				t.Fatalf("err = %q (%#v)", err, refused)
-			}
-			if strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\x1b\r\n") {
-				t.Fatalf("unsafe error: %q", err)
-			}
-		})
-	}
-}
-
 func TestRefusedReadsAStringDetail(t *testing.T) {
 	const flowSecret = "collect-secret-value"
 	cases := []struct {
@@ -547,13 +493,13 @@ func TestLoginDoesNotRetryAPausedRefusal(t *testing.T) {
 	}
 }
 
-func TestVerifyRedactsTheTokenItSentFromARefusal(t *testing.T) {
-	const plain = "plain-token-value-1234"
-	reply := answer(http.StatusUnauthorized, pausedBody("Token "+plain+" is paused."))
+func TestCollectRedactsTheSecretItSentFromARefusal(t *testing.T) {
+	const plain = "plain-collect-secret-1234"
+	reply := answer(http.StatusUnauthorized, pausedBody("Secret "+plain+" is paused."))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reply(w) }))
 	defer server.Close()
-	err := Client{APIURL: server.URL, HTTPClient: server.Client()}.Verify(context.Background(), plain, "feed_npm")
-	if err == nil || err.Error() != "Token [redacted] is paused." {
+	_, err := Client{APIURL: server.URL, HTTPClient: server.Client()}.Collect(context.Background(), Started{FlowID: "tfl_1", CollectSecret: plain})
+	if err == nil || err.Error() != "Secret [redacted] is paused." {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -705,7 +651,7 @@ func TestLoginClientDoesNotFollowRedirects(t *testing.T) {
 	}))
 	defer api.Close()
 
-	err := Client{APIURL: api.URL, HTTPClient: api.Client()}.Verify(context.Background(), secret, "feed_npm")
+	_, err := Client{APIURL: api.URL, HTTPClient: api.Client()}.Collect(context.Background(), Started{FlowID: "tfl_1", CollectSecret: secret})
 	if err == nil {
 		t.Fatal("expected redirect refusal error")
 	}
@@ -730,7 +676,7 @@ func TestLoginClientRedactsAndSanitizesTransportErrors(t *testing.T) {
 			}),
 		},
 	}
-	err := client.Verify(context.Background(), rawSecret, "feed_npm")
+	_, err := client.Collect(context.Background(), Started{FlowID: "tfl_1", CollectSecret: rawSecret})
 	if err == nil {
 		t.Fatal("expected transport error")
 	}

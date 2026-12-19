@@ -122,20 +122,6 @@ func (c Client) Collect(ctx context.Context, started Started) (*Collected, error
 	return &collected, nil
 }
 
-// Verify proves PackageMaze accepts the Token for reads on one of its Feeds.
-func (c Client) Verify(ctx context.Context, tokenSecret string, feedID string) error {
-	var result struct {
-		Verified bool `json:"verified"`
-	}
-	if _, err := c.post(ctx, "/tokens/verify", map[string]string{"feed_id": feedID, "required_scope": "read", "token_secret": tokenSecret}, &result, tokenSecret); err != nil {
-		return err
-	}
-	if !result.Verified {
-		return errors.New("PackageMaze did not verify the Token")
-	}
-	return nil
-}
-
 // post sends body and decodes a 2xx answer into out. secrets are values in body
 // that must never appear in a refusal's text.
 func (c Client) post(ctx context.Context, child string, body any, out any, secrets ...string) (int, error) {

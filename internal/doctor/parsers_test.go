@@ -134,7 +134,7 @@ func TestRedactionNeverKeepsTokenShapesOrURLCredentials(t *testing.T) {
 	if got := redactURL("https://__token__:pm_abc-123@pkg.packagemaze.com/acme/pypi/simple/"); got != "https://pkg.packagemaze.com/acme/pypi/simple/" {
 		t.Fatalf("redactURL = %q", got)
 	}
-	if got := redactText("token pm_abc_123 and plain-secret", "plain-secret"); got != "token [redacted] and [redacted]" {
+	if got := redactText("token pm_abc_123 and pm_s2_trailing- and plain-secret", "plain-secret"); got != "token [redacted] and [redacted] and [redacted]" {
 		t.Fatalf("redactText = %q", got)
 	}
 }

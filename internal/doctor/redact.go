@@ -9,7 +9,7 @@ import (
 
 const redacted = "[redacted]"
 
-var tokenSecretPattern = regexp.MustCompile(`\bpm_[A-Za-z0-9_-]+\b`)
+var tokenSecretPattern = regexp.MustCompile(`\bpm_[A-Za-z0-9_-]+`)
 
 // redactURL drops the userinfo from a URL so a credential embedded the way pip
 // expects (https://__token__:<secret>@host/...) never reaches a report.

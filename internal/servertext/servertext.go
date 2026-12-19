@@ -15,7 +15,7 @@ const MaxRunes = 400
 
 const redacted = "[redacted]"
 
-var tokenSecretPattern = regexp.MustCompile(`\bpm_[A-Za-z0-9_-]+\b`)
+var tokenSecretPattern = regexp.MustCompile(`\bpm_[A-Za-z0-9_-]+`)
 
 // Line returns value as one bounded line: every PackageMaze Token Secret shape
 // and each given secret is redacted first, then line breaks (including the
