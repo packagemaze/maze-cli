@@ -345,6 +345,35 @@ it. A Feed of any other Artifact Protocol, a `--format`, or a missing command
 fails before anything runs. Bun, Poetry, PDM, and PyPI publishing tools are
 not configured.
 
+## Docker BuildKit Secret Bundle
+
+`maze auth docker-bundle` exchanges a job's workload identity token for a
+short-lived `docker-build` PackageMaze Token and writes a mode-`0600` POSIX
+shell secret bundle script for the Feed's Artifact Protocol:
+
+```sh
+maze auth docker-bundle --feed <organization>/<feed>
+maze auth docker-bundle \
+  --feed <organization>/<feed> \
+  --secret-id packagemaze_npm_app \
+  --format shell
+```
+
+Stdout contains only non-secret bundle metadata (`secret_id`, `secret_path`,
+`secret_args`, `secret_files`, `feed`, `feed_base_url`, `artifact_protocol`,
+`expires_at`, and optional `build_number`/`build_url`); the Token Secret is
+written only to the private bundle file. Pass `secret_args` to
+`docker buildx build` (or `secret_files` to `docker/build-push-action`) and
+source `/run/secrets/<secret_id>` inside a Dockerfile `RUN` step:
+
+```dockerfile
+RUN --mount=type=secret,id=packagemaze_npm \
+    . /run/secrets/packagemaze_npm && npm ci
+```
+
+The bundle configures temporary package-client settings scoped to the Feed URL
+and removes the temporary directory automatically when the `RUN` shell exits.
+
 ## Injected Identity
 
 Some sandbox platforms keep the identity token outside the workload: their
@@ -582,8 +611,10 @@ its issuer selects the verifier.
 
 PackageMaze publishes only with an identity token no earlier exchange used. A
 CircleCI token carries no unique ID, so two requested in the same second are the
-same token. Before requesting one to publish, `maze` waits one second; a token
-you supply in `MAZE_OIDC_TOKEN` must be requested fresh for each publish.
+same token. When `maze` runs `circleci run oidc get` itself to publish and
+PackageMaze reports `oidc_assertion_replayed`, `maze` waits one second and
+requests a fresh identity token once; a token you supply in `MAZE_OIDC_TOKEN`
+must be requested fresh for each publish.
 
 The command also sends a fixed, non-secret allowlist of CircleCI's built-in job
 environment for Build reporting: job number and URL, job name, parallel node

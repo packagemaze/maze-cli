@@ -3,12 +3,15 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/packagemaze/maze-cli/internal/api"
 )
 
 // gitHubActionsEnv is a job that can request its own identity token.
@@ -92,29 +95,53 @@ func TestExchangeNamesAProviderOnlyWhenMazeFetchedTheTokenOrTheCallerNamedOne(t 
 	}
 }
 
-func TestExchangeWaitsASecondBeforeMintingACircleCITokenToPublish(t *testing.T) {
+type replayOnceExchanger struct {
+	requests []api.CITokenRequest
+	err      error
+}
+
+func (e *replayOnceExchanger) ExchangeCI(_ context.Context, request api.CITokenRequest) (api.CITokenResponse, error) {
+	e.requests = append(e.requests, request)
+	if len(e.requests) == 1 && e.err != nil {
+		return api.CITokenResponse{}, e.err
+	}
+	return api.CITokenResponse{
+		Token:           "pm_token",
+		ExpiresAt:       time.Date(2026, 4, 12, 12, 15, 0, 0, time.UTC),
+		TokenType:       "Bearer",
+		Feed:            request.Feed,
+		ExchangePurpose: request.Purpose,
+	}, nil
+}
+
+func TestExchangeSkipsInitialSleepOnCircleCIPublishAndRetriesOnceOnReplay(t *testing.T) {
 	tests := []struct {
 		name      string
 		purpose   string
 		env       map[string]string
+		firstErr  error
 		wantMints int
 		wantWaits []time.Duration
+		wantToken string
 	}{
-		{name: "publish minted with the CircleCI CLI", purpose: "publish", env: map[string]string{"CIRCLECI": "true"}, wantMints: 1, wantWaits: []time.Duration{time.Second}},
-		{name: "install minted with the CircleCI CLI", purpose: "install", env: map[string]string{"CIRCLECI": "true"}, wantMints: 1},
-		{name: "publish supplied in MAZE_OIDC_TOKEN", purpose: "publish", env: map[string]string{"CIRCLECI": "true", "MAZE_OIDC_TOKEN": "supplied"}},
+		{name: "first publish minted with CircleCI CLI does not sleep", purpose: "publish", env: map[string]string{"CIRCLECI": "true"}, wantMints: 1, wantToken: "minted-1"},
+		{name: "publish replayed on CircleCI waits one second and re-mints once", purpose: "publish", env: map[string]string{"CIRCLECI": "true"}, firstErr: &api.StatusError{StatusCode: http.StatusConflict, Code: "oidc_assertion_replayed"}, wantMints: 2, wantWaits: []time.Duration{time.Second}, wantToken: "minted-2"},
+		{name: "install minted with CircleCI CLI", purpose: "install", env: map[string]string{"CIRCLECI": "true"}, wantMints: 1, wantToken: "minted-1"},
+		{name: "publish supplied in MAZE_OIDC_TOKEN", purpose: "publish", env: map[string]string{"CIRCLECI": "true", "MAZE_OIDC_TOKEN": "supplied"}, wantToken: "supplied"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			clock := newTestClock()
 			var events []string
-			exchanger := &recordingExchanger{t: t}
+			mintCount := 0
+			exchanger := &replayOnceExchanger{err: test.firstErr}
 			_, _, err := Exchange(context.Background(), Config{Feeds: []string{"your-org/npm"}, Purpose: test.purpose}, Dependencies{
 				Env:      mapLookup(test.env),
 				LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
 				CommandRunner: func(context.Context, string, ...string) ([]byte, error) {
+					mintCount++
 					events = append(events, "mint")
-					return []byte("minted"), nil
+					return []byte(fmt.Sprintf("minted-%d", mintCount)), nil
 				},
 				Exchanger: exchanger,
 				Now:       func() time.Time { return clock.now },
@@ -126,37 +153,47 @@ func TestExchangeWaitsASecondBeforeMintingACircleCITokenToPublish(t *testing.T) 
 			if err != nil {
 				t.Fatalf("Exchange: %v", err)
 			}
-			if test.wantMints > 0 && exchanger.request.OIDCToken != "minted" {
-				t.Fatalf("oidc_token = %q, want the minted token", exchanger.request.OIDCToken)
+			lastRequest := exchanger.requests[len(exchanger.requests)-1]
+			if lastRequest.OIDCToken != test.wantToken {
+				t.Fatalf("oidc_token = %q, want %q", lastRequest.OIDCToken, test.wantToken)
 			}
-			if mints := strings.Count(strings.Join(events, " "), "mint"); mints != test.wantMints {
-				t.Fatalf("CircleCI mints = %d, want %d", mints, test.wantMints)
+			if mintCount != test.wantMints {
+				t.Fatalf("CircleCI mints = %d, want %d", mintCount, test.wantMints)
 			}
 			if !reflect.DeepEqual(clock.waits, test.wantWaits) {
 				t.Fatalf("waits = %v, want %v", clock.waits, test.wantWaits)
 			}
-			if len(test.wantWaits) > 0 && !reflect.DeepEqual(events, []string{"wait", "mint"}) {
-				t.Fatalf("events = %v, want the wait before the mint", events)
+			if len(test.wantWaits) > 0 {
+				if !reflect.DeepEqual(events, []string{"mint", "wait", "mint"}) {
+					t.Fatalf("events = %v, want mint -> wait -> mint", events)
+				}
+				if exchanger.requests[0].RetrySecret == exchanger.requests[1].RetrySecret {
+					t.Fatal("expected a fresh RetrySecret on the re-minted publish retry")
+				}
 			}
 		})
 	}
 }
 
-func TestExchangeStopsWithoutMintingWhenCancelledBeforeACircleCIPublishMint(t *testing.T) {
+func TestExchangeStopsWithoutRemintingWhenCancelledBeforeCircleCIReplayRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	exchanger := &recordingExchanger{t: t}
+	mintCount := 0
+	exchanger := &replayOnceExchanger{err: &api.StatusError{StatusCode: http.StatusConflict, Code: "oidc_assertion_replayed"}}
 	_, _, err := Exchange(ctx, Config{Feeds: []string{"your-org/npm"}, Purpose: "publish"}, Dependencies{
 		Env:      mapLookup(map[string]string{"CIRCLECI": "true"}),
 		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
 		CommandRunner: func(context.Context, string, ...string) ([]byte, error) {
-			t.Fatal("minted after the job was cancelled")
-			return nil, nil
+			mintCount++
+			return []byte("minted-1"), nil
 		},
 		Exchanger: exchanger,
+		Sleep: func(ctx context.Context, _ time.Duration) error {
+			cancel()
+			return ctx.Err()
+		},
 	})
-	if !errors.Is(err, context.Canceled) || exchanger.called {
-		t.Fatalf("err = %v, exchanged = %v", err, exchanger.called)
+	if !errors.Is(err, context.Canceled) || mintCount != 1 {
+		t.Fatalf("err = %v, mintCount = %d", err, mintCount)
 	}
 }
 

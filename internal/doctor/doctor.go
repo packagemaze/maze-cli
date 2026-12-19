@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/packagemaze/maze-cli/internal/ci"
@@ -382,34 +383,71 @@ func ciFeedChecks(declarations []Declaration, committed map[string]bool) []Check
 	return checks
 }
 
-// probeFeeds probes each configured Feed once and stops after the first sign
-// that PackageMaze cannot be reached or is throttling this client, so a run
-// never waits out several timeouts or feeds the throttle.
+type feedProbeOutcome struct {
+	probed   bool
+	source   tokensource.Source
+	result   ProbeResult
+	protocol ArtifactProtocol
+	note     *NotChecked
+}
+
+// probeFeeds probes configured Feeds concurrently (up to maxProbedFeeds) and
+// cancels sibling probes on the first sign that PackageMaze cannot be reached
+// or is throttling this client, so a run never waits out several timeouts or
+// feeds the throttle. Results are folded in original Feed order.
 func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens map[string]tokensource.Source, otherDomain map[string]tokensource.Source) ([]Check, []NotChecked) {
-	var checks []Check
-	var notes []NotChecked
+	outcomes := make([]feedProbeOutcome, len(feeds))
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
 	for position, feed := range feeds {
 		if position >= maxProbedFeeds {
-			notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; at most %d Feeds are probed per run. Pass --feed to choose.", feed.Slug(), maxProbedFeeds)})
+			outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; at most %d Feeds are probed per run. Pass --feed to choose.", feed.Slug(), maxProbedFeeds)}
 			continue
 		}
 		source, ok := tokens[feed.Organization]
 		if !ok {
 			if other, mismatched := otherDomain[feed.Organization]; mismatched {
-				notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; profile %s belongs to another Package Client Domain.", feed.Slug(), servertext.Line(other.Name))})
+				outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; profile %s belongs to another Package Client Domain.", feed.Slug(), servertext.Line(other.Name))}
 			} else {
-				notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; no Token was chosen for Organization %s.", feed.Slug(), feed.Organization)})
+				outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; no Token was chosen for Organization %s.", feed.Slug(), feed.Organization)}
 			}
 			continue
 		}
-		result, protocol := probeFeed(ctx, prober, feed, source.Token)
-		checks = append(checks, probeCheck(result, feed.Feed, protocol, source))
-		switch result.Outcome {
+		outcomes[position].probed = true
+		outcomes[position].source = source
+		wg.Add(1)
+		go func(index int, target FeedReport, token string) {
+			defer wg.Done()
+			result, protocol := probeFeed(probeCtx, prober, target, token)
+			outcomes[index].result = result
+			outcomes[index].protocol = protocol
+			if result.Outcome == ProbeUnreachable || result.Outcome == ProbeThrottled {
+				cancel()
+			}
+		}(position, feed, source.Token)
+	}
+	wg.Wait()
+
+	var checks []Check
+	var notes []NotChecked
+	for position, feed := range feeds {
+		outcome := outcomes[position]
+		if outcome.note != nil {
+			notes = append(notes, *outcome.note)
+			continue
+		}
+		if !outcome.probed {
+			continue
+		}
+		checks = append(checks, probeCheck(outcome.result, feed.Feed, outcome.protocol, outcome.source))
+		switch outcome.result.Outcome {
 		case ProbeTokenRejected:
 			notes = append(notes, NotChecked{Check: "token_rejection_reason", Reason: "PackageMaze does not tell package clients why a Token was rejected, so maze doctor cannot distinguish an expired, revoked, wrong-Feed, or read-less Token."})
 		case ProbeUnreachable, ProbeThrottled:
 			for _, remaining := range feeds[position+1:] {
-				notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed after the previous request %s.", remaining.Slug(), map[ProbeOutcome]string{ProbeUnreachable: "could not reach PackageMaze", ProbeThrottled: "was throttled"}[result.Outcome])})
+				notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed after the previous request %s.", remaining.Slug(), map[ProbeOutcome]string{ProbeUnreachable: "could not reach PackageMaze", ProbeThrottled: "was throttled"}[outcome.result.Outcome])})
 			}
 			return checks, notes
 		}

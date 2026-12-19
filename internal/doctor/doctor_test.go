@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -36,12 +37,15 @@ func writeFixture(t *testing.T, files map[string]string) string {
 }
 
 type fakeProber struct {
+	mu       sync.Mutex
 	requests []ProbeRequest
 	results  map[ArtifactProtocol]ProbeResult
 }
 
 func (f *fakeProber) Probe(_ context.Context, request ProbeRequest) ProbeResult {
+	f.mu.Lock()
 	f.requests = append(f.requests, request)
+	f.mu.Unlock()
 	result, ok := f.results[request.Protocol]
 	if !ok {
 		result = ProbeResult{Outcome: ProbeAccepted, StatusCode: 200}
@@ -448,18 +452,69 @@ authenticate = "always"
 	}
 }
 
-func TestProbingStopsAfterPackageMazeIsUnreachable(t *testing.T) {
+type funcProber func(ctx context.Context, request ProbeRequest) ProbeResult
+
+func (fn funcProber) Probe(ctx context.Context, request ProbeRequest) ProbeResult {
+	return fn(ctx, request)
+}
+
+func TestProbingCancelsSiblingsWhenPackageMazeIsUnreachable(t *testing.T) {
 	dir := writeFixture(t, map[string]string{
 		".npmrc":         "registry=" + fixtureFeedBaseURL + "\n@other:registry=https://pkg.packagemaze.com/acme/second/\n",
 		"pyproject.toml": "[[tool.uv.index]]\nname = \"packagemaze\"\nurl = \"" + fixtureSimpleURL + "\"\ndefault = true\nauthenticate = \"always\"\n",
 	})
-	prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolNpm: {Outcome: ProbeUnreachable, Err: errors.New("dial tcp: timeout")}}}
-	report := runDoctor(t, Config{Dir: dir}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
-	if len(prober.requests) != 1 {
-		t.Fatalf("probing continued after an unreachable answer: %#v", prober.requests)
+	siblingCancelled := make(chan struct{}, 2)
+	prober := funcProber(func(ctx context.Context, request ProbeRequest) ProbeResult {
+		if request.Feed.Name == "npm" {
+			return ProbeResult{Outcome: ProbeUnreachable, Err: errors.New("dial tcp: timeout")}
+		}
+		<-ctx.Done()
+		siblingCancelled <- struct{}{}
+		return ProbeResult{Outcome: ProbeUnreachable, Err: ctx.Err()}
+	})
+	report, _, err := Run(context.Background(), Config{Dir: dir}, Dependencies{
+		Env:    mapEnv(map[string]string{"MAZE_TOKEN": "pm_live_secret"}),
+		Prober: prober,
+	})
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if len(siblingCancelled) != 2 {
+		t.Fatalf("expected 2 sibling probes to observe cancellation, got %d", len(siblingCancelled))
 	}
 	requireCode(t, report, "packagemaze_unreachable", StatusWarning)
 	requireNotChecked(t, report, "live_token_check", "could not reach PackageMaze")
+}
+
+func TestProbingRunsFeedsConcurrently(t *testing.T) {
+	dir := writeFixture(t, map[string]string{
+		".npmrc":         "registry=" + fixtureFeedBaseURL + "\n",
+		"pyproject.toml": "[[tool.uv.index]]\nname = \"packagemaze\"\nurl = \"" + fixtureSimpleURL + "\"\ndefault = true\nauthenticate = \"always\"\n",
+	})
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	prober := funcProber(func(_ context.Context, _ ProbeRequest) ProbeResult {
+		arrived <- struct{}{}
+		<-release
+		return ProbeResult{Outcome: ProbeAccepted, StatusCode: 200}
+	})
+	done := make(chan Report, 1)
+	go func() {
+		report, _, err := Run(context.Background(), Config{Dir: dir}, Dependencies{
+			Env:    mapEnv(map[string]string{"MAZE_TOKEN": "pm_live_secret"}),
+			Prober: prober,
+		})
+		if err != nil {
+			t.Errorf("Run returned error: %v", err)
+		}
+		done <- report
+	}()
+	// Both probes must enter Probe concurrently before either returns.
+	<-arrived
+	<-arrived
+	close(release)
+	report := <-done
+	requireCode(t, report, "read_token_ready", StatusPass)
 }
 
 func TestJSONOutputCarriesStableFields(t *testing.T) {

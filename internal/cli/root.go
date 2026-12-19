@@ -79,6 +79,7 @@ func newAuthCommand(deps auth.Dependencies) *cobra.Command {
 	authCommand.AddCommand(newExchangeOIDCCommand(deps))
 	authCommand.AddCommand(newShowIdentityCommand(deps))
 	authCommand.AddCommand(newAuthExecCommand(deps, defaultExecDependencies()))
+	authCommand.AddCommand(newAuthDockerBundleCommand(deps, defaultDockerBundleDependencies()))
 	return authCommand
 }
 

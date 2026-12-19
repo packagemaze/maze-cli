@@ -105,11 +105,6 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Result, error) 
 	if err := SaveProfileWithSecret(path, profile, saved, collected.TokenSecret, deps.SecretStore); err != nil {
 		return Result{}, fmt.Errorf("save profile %s: %w", profile, err)
 	}
-	if len(collected.Feeds) > 0 {
-		if err := client.Verify(ctx, collected.TokenSecret, collected.Feeds[0].ID); err != nil {
-			return Result{}, fmt.Errorf("the Token was saved to profile %s but did not verify: %w", profile, err)
-		}
-	}
 	return Result{
 		Organization:      collected.Organization,
 		Profile:           profile,
