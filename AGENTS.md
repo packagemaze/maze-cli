@@ -4,7 +4,7 @@
 - Keep this repository limited to CLI source, tests, docs, and release
   automation.
 - Use `go test ./...`, `go vet ./...`, `gofmt`, and `go build ./cmd/maze`.
-- CI runs on GitHub Actions using Blacksmith runners from
+- CI runs on GitHub Actions using standard GitHub-hosted runners from
   `.github/workflows/`. Linux, macOS, and Windows are officially tested
   targets: keep `go test ./...` passing on all three, and skip only tests
   that drive the Linux-only bash release pipeline.
