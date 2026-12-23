@@ -2,6 +2,7 @@ package clientconfig
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 type Filesystem struct {
 	// MkdirTemp creates a new directory only its owner can open.
 	MkdirTemp func(dir string, pattern string) (string, error)
+	// MkdirAll creates a directory and its missing parents with perm.
+	MkdirAll func(path string, perm fs.FileMode) error
 	// CreateFile creates a new file with perm, failing if it exists.
 	CreateFile func(name string, content []byte, perm fs.FileMode) error
 	RemoveAll  func(path string) error
@@ -19,7 +22,7 @@ type Filesystem struct {
 // OSFilesystem is the operating system's filesystem. os.MkdirTemp creates
 // directories with mode 0700.
 func OSFilesystem() Filesystem {
-	return Filesystem{MkdirTemp: os.MkdirTemp, CreateFile: createFile, RemoveAll: os.RemoveAll}
+	return Filesystem{MkdirTemp: os.MkdirTemp, MkdirAll: os.MkdirAll, CreateFile: createFile, RemoveAll: os.RemoveAll}
 }
 
 func createFile(name string, content []byte, perm fs.FileMode) error {
@@ -51,9 +54,17 @@ func (workspace *Workspace) Dir() string {
 	return workspace.dir
 }
 
-// Write creates a file only its owner can read.
+// Write creates a file only its owner can read. A slash-separated name puts it
+// in subdirectories only the owner can open.
 func (workspace *Workspace) Write(name string, content []byte) (string, error) {
-	path := filepath.Join(workspace.dir, filepath.Base(name))
+	local, err := filepath.Localize(name)
+	if err != nil {
+		return "", fmt.Errorf("private file name %q: %w", name, err)
+	}
+	path := filepath.Join(workspace.dir, local)
+	if err := workspace.fs.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
 	return path, workspace.fs.CreateFile(path, content, 0o600)
 }
 

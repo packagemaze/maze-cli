@@ -108,7 +108,8 @@ type Contribution struct {
 	Clear []string
 }
 
-// Files writes private files that live only as long as the command.
+// Files writes private files that live only as long as the command. A name may
+// have slash-separated directories; Write returns the file's path.
 type Files interface {
 	Write(name string, content []byte) (string, error)
 }

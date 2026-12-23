@@ -48,7 +48,16 @@ type execHarness struct {
 	stopped  bool
 	exchange string
 	bodies   []string
+	// feed answers GET requests for a Feed whose URL starts with feedOrigin.
+	feed http.HandlerFunc
+	// signals, when set, is where the command's signals come from.
+	signals chan os.Signal
+	// inspect sees the command's environment while the command runs.
+	inspect func(env map[string]string)
 }
+
+// feedOrigin in a response stands for the test server's own origin.
+const feedOrigin = "https://feed-origin.invalid"
 
 func newExecHarness(t *testing.T, response string) *execHarness {
 	return &execHarness{t: t, root: t.TempDir(), response: response, clock: newTestClock()}
@@ -63,7 +72,10 @@ func (h *execHarness) dependencies() execDependencies {
 			return []string{"PATH=/bin", "npm_config_registry=https://registry.npmjs.org/", "PIP_EXTRA_INDEX_URL=https://pypi.org/simple/"}
 		},
 		Signals: func() (<-chan os.Signal, func()) {
-			signals := make(chan os.Signal, 1)
+			signals := h.signals
+			if signals == nil {
+				signals = make(chan os.Signal, 1)
+			}
 			if h.signal != nil {
 				signals <- h.signal
 			}
@@ -89,6 +101,9 @@ func (h *execHarness) run(spec subprocess.Spec, signals <-chan os.Signal) (int, 
 		child.dirMode = fileMode(h.t, filepath.Dir(path))
 	}
 	h.child = child
+	if h.inspect != nil {
+		h.inspect(child.env)
+	}
 	select {
 	case received := <-signals:
 		return 128 + int(received.(syscall.Signal)), nil
@@ -108,7 +123,12 @@ func fileMode(t *testing.T, path string) fs.FileMode {
 // execute runs maze auth exec against a backend answering with each of
 // h.failures, then h.response.
 func (h *execHarness) execute(args ...string) (string, string, error) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if h.feed != nil && request.Method == http.MethodGet {
+			h.feed(writer, request)
+			return
+		}
 		content, _ := io.ReadAll(request.Body)
 		h.exchange = string(content)
 		h.bodies = append(h.bodies, h.exchange)
@@ -116,7 +136,7 @@ func (h *execHarness) execute(args ...string) (string, string, error) {
 			h.failures[attempt-1](writer)
 			return
 		}
-		_, _ = io.WriteString(writer, h.response)
+		_, _ = io.WriteString(writer, strings.ReplaceAll(h.response, feedOrigin, server.URL))
 	}))
 	defer server.Close()
 	deps := auth.Dependencies{

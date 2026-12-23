@@ -13,15 +13,20 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/auth"
 	"github.com/packagemaze/maze-cli/internal/dockerbundle"
+	dockerbundlehex "github.com/packagemaze/maze-cli/internal/dockerbundle/hex"
 	dockerbundlenpm "github.com/packagemaze/maze-cli/internal/dockerbundle/npm"
 	dockerbundlepypi "github.com/packagemaze/maze-cli/internal/dockerbundle/pypi"
+	"github.com/packagemaze/maze-cli/internal/hexrepo"
 )
 
 // dockerBundleRenderers is the composition root's selection of Docker BuildKit
-// secret bundle renderers for each Artifact Protocol PackageMaze serves.
-var dockerBundleRenderers = dockerbundle.Registry{
-	"npm":  dockerbundlenpm.Render,
-	"pypi": dockerbundlepypi.Render,
+// secret bundle renderers for each supported Artifact Protocol.
+func dockerBundleRenderers(hexPublicKey hexrepo.PublicKeySource) dockerbundle.Registry {
+	return dockerbundle.Registry{
+		"hex":  dockerbundlehex.Renderer(hexPublicKey),
+		"npm":  dockerbundlenpm.Render,
+		"pypi": dockerbundlepypi.Render,
+	}
 }
 
 type dockerBundleDependencies struct {
@@ -50,6 +55,7 @@ func newAuthDockerBundleCommand(deps auth.Dependencies, bundleDeps dockerBundleD
 			"bundle file and is never printed to stdout or stderr.",
 		Example: "  maze auth docker-bundle --feed your-org/npm\n" +
 			"  maze auth docker-bundle --feed your-org/pypi --secret-id packagemaze_pypi_app --format shell\n" +
+			"  maze auth docker-bundle --feed your-org/hex\n" +
 			"  your-platform-token-command | maze auth docker-bundle --identity-token-stdin --feed your-org/npm",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -155,7 +161,7 @@ func runAuthDockerBundle(
 		},
 		Token:    result.Token,
 		SecretID: secretID,
-	}, dockerBundleRenderers, bundleDeps.Filesystem)
+	}, dockerBundleRenderers(feedPublicKey(cmd.Context(), deps, resolved)), bundleDeps.Filesystem)
 	if err != nil {
 		return err
 	}
