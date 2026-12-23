@@ -528,7 +528,7 @@ func TestHexHeadlineNamesWhatItFound(t *testing.T) {
 
 func TestHexAdviceNamesOnlyWorkingSetups(t *testing.T) {
 	hint := tokenWiringHint(ProtocolHex)
-	if !strings.Contains(hint, "hex.repo add hexpm https://<host>/<organization>/<feed> --fetch-public-key") || !strings.Contains(hint, "--no-oauth-exchange") {
+	if !strings.Contains(hint, "hex.repo add <name> https://<host>/<organization>/<feed>/repos/<name> --fetch-public-key") {
 		t.Fatalf("hint = %q", hint)
 	}
 	report := offlineHexReport(t, map[string]string{"rebar.config": `{hex, [{repos, [#{name => <<"hexpm">>, repo_url => <<"` + fixtureHexURL + `">>}]}]}.`}, nil)
