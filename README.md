@@ -547,8 +547,12 @@ For Mix (Hex 2.8.0 or later) and Rebar3 (3.28.1 or later, with `rebar3_hex`
 - mirror settings: `HEX_TRUSTED_MIRROR_URL` wins over `HEX_MIRROR`, so setting
   both is fine, but a Feed set only as `HEX_MIRROR` fails because Mix sends that
   kind of mirror no Token;
-- a repository key that Mix would exchange at hex.pm because neither
-  `HEX_API_URL` nor `--no-oauth-exchange` is set;
+- a repository key that Mix would exchange at hex.pm because no Feed
+  API URL is set and `--no-oauth-exchange` was not used;
+- the Feed's public key: Hex clients verify `hexpm` with Hex.pm's own keys until
+  they are given another. A missing `repo_public_key` in `rebar.config` is
+  reported; Mix keeps the key in user-level configuration, so for a mirror
+  setting the report says it was not determined;
 - `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN`, and their `mix.exs` and
   `rebar.config` forms, reported as `registry_verification_disabled`;
 - literal keys in `mix.exs`, `rebar.config`, and workflows. A reference such as

@@ -172,11 +172,15 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 		Checks:        checks,
 		NotChecked:    notChecked,
 		Docs:          []string{DocsFixAFailingInstall, DocsAgentQuickstart},
+		hex:           scan.hex,
 	}
 	if len(feeds) == 0 && report.Status != StatusFail {
 		report.Status = StatusNotSetUp
 	}
 	report.NextStep = nextStep(report.Status)
+	if report.Status != StatusFail && slices.ContainsFunc(notChecked, func(note NotChecked) bool { return note.Check == hexKeyCheckName }) {
+		report.NextStep = "No check failed, but whether Mix has the Feed's public key was not determined, and installs fail without it. Compare the output of mix hex.repo show hexpm --public-key with the Feed's key, then review any warnings."
+	}
 	return report, resolved, nil
 }
 

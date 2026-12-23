@@ -139,11 +139,12 @@ func hexSwitchOn(raw string, clients hexClients) bool {
 
 // hexSettingReading records what one place declares and checks each value on
 // its own. mirrorShadowed says a trusted mirror elsewhere already wins over
-// this place's plain mirror, so that mirror is not in effect.
-func hexSettingReading(domain packageClientDomain, settings hexSettings, clients hexClients, committed bool, mirrorShadowed bool) reading {
+// this place's plain mirror, so that mirror is not in effect. ready says the
+// client is known to have the public key a Feed used as a mirror needs.
+func hexSettingReading(domain packageClientDomain, settings hexSettings, clients hexClients, committed bool, mirrorShadowed bool, ready bool) reading {
 	var result reading
 	if mirror, trusted, ok := settings.mirror(); ok && !mirror.dynamic && (trusted || !mirrorShadowed) {
-		result.hexRepository(domain, mirror, trusted, committed)
+		result.hexRepository(domain, mirror, trusted && ready, committed)
 	}
 	if api, ok := settings[hexAPIURL]; ok && !api.dynamic {
 		result.hexAPI(domain, api, committed)
@@ -246,8 +247,8 @@ func hexNameCheck(declaration Declaration, name string, signed string) Check {
 // what one client run sees; committedFeed is the Feed the repository's own
 // files choose, which an environment mirror can override. exchangeSettled says
 // something this reader cannot follow may already set the API URL or turn the
-// exchange off.
-func hexRouteChecks(domain packageClientDomain, effective hexSettings, clients hexClients, committedFeed *Feed, exchangeSettled bool) []Check {
+// exchange off. rebarKeyMissing says rebar.config gives hexpm no public key.
+func hexRouteChecks(domain packageClientDomain, effective hexSettings, clients hexClients, committedFeed *Feed, exchangeSettled bool, rebarKeyMissing bool) []Check {
 	mirror, trusted, ok := effective.mirror()
 	if !ok || mirror.dynamic {
 		return nil
@@ -278,11 +279,15 @@ func hexRouteChecks(domain packageClientDomain, effective hexSettings, clients h
 			fmt.Sprintf("Set HEX_TRUSTED_MIRROR_URL (or trusted_mirror_url in mix.exs) to %s instead. See %s", target.HexRepositoryURL(), DocsHexConfig),
 		).at(source).forFeed(target)}
 	}
+	var checks []Check
+	if clients.rebar3 && rebarKeyMissing {
+		checks = append(checks, rebarMirrorKeyCheck(source, setting, target))
+	}
 	key, hasKey := effective[hexReposKey]
 	if !clients.mix || !hasKey || exchangeSettled {
-		return nil
+		return checks
 	}
-	return hexExchangeChecks(domain, effective, key.source, key.setting, target)
+	return append(checks, hexExchangeChecks(domain, effective, key.source, key.setting, target)...)
 }
 
 // hexExchangeChecks reports a repository key that Mix would send to a host
@@ -306,7 +311,7 @@ func hexExchangeChecks(domain packageClientDomain, effective hexSettings, source
 		"client_config_incomplete",
 		StatusWarning,
 		fmt.Sprintf("Mix exchanges %s for a short-lived token at the Hex API URL before it reads the repository, and %s, so it sends the key for Feed %s to %s.", servertext.Line(setting), where, target.Slug(), urlHost(exchangeURL)),
-		fmt.Sprintf("Run mix hex.repo set hexpm --no-oauth-exchange so Mix sends the key only to the Feed, or set HEX_API_URL to %s. If the exchange is already off in user-level Hex configuration, no change is needed. See %s", target.HexAPIURL(), DocsHexRepositories),
+		fmt.Sprintf("Run mix hex.repo set hexpm --no-oauth-exchange so Mix sends the key only to the Feed. If the exchange is already off in user-level Hex configuration, no change is needed. See %s", DocsHexRepositories),
 	).at(servertext.Line(source)).forFeed(target)}
 }
 
@@ -343,11 +348,13 @@ func hexVerificationCheck(source string, setting string, effect string) Check {
 func scanHex(p *project, domain packageClientDomain, env ci.LookupEnv) reading {
 	files := readHexFiles(p, domain)
 	mainProject := files.mainMixSettings()
-	workflows := readHexWorkflows(p, domain, mainProject, mirrorFeed(domain, mainProject, files.rebarFeed))
+	rebarKeyMissing := !files.rebarKeyed && !files.rebarUnknown
+	workflows := readHexWorkflows(p, domain, mainProject, mirrorFeed(domain, mainProject, files.rebarFeed), rebarKeyMissing)
 	if !files.clients.any() && !workflows.used {
 		return reading{}
 	}
 	result := files.reading
+	result.hex = true
 	clients := files.clients
 	if !clients.any() {
 		clients = hexClients{mix: true, rebar3: true}
@@ -361,19 +368,25 @@ func scanHex(p *project, domain packageClientDomain, env ci.LookupEnv) reading {
 	}
 	_, environmentTrusted := environment[hexTrustedMirror]
 	for _, settings := range files.mixProjects {
-		result.merge(hexSettingReading(domain, settings, hexClients{mix: true}, true, environmentTrusted))
+		result.merge(hexSettingReading(domain, settings, hexClients{mix: true}, true, environmentTrusted, false))
 	}
 	result.merge(workflows.reading)
-	result.merge(hexSettingReading(domain, environment, clients, false, false))
+	result.merge(hexSettingReading(domain, environment, clients, false, false, !clients.mix && files.rebarKeyed))
 
 	projects := files.mixProjects
 	if len(projects) == 0 {
 		projects = []hexSettings{nil}
 	}
+	mixKeyUnknown := workflows.mixKeyUnknown
 	for _, settings := range projects {
-		result.add(hexRouteChecks(domain, environment.over(settings), clients, mirrorFeed(domain, settings, files.rebarFeed), false)...)
+		effective := environment.over(settings)
+		result.add(hexRouteChecks(domain, effective, clients, mirrorFeed(domain, settings, files.rebarFeed), false, rebarKeyMissing && files.clients.rebar3)...)
+		mixKeyUnknown = mixKeyUnknown || clients.mix && trustedMirrorNamesFeed(domain, effective)
 	}
-	if mirror, trusted, ok := environment.mirror(); !ok || !trusted || !namesFeed(domain, mirror) {
+	if mixKeyUnknown {
+		p.notes = append(p.notes, NotChecked{Check: hexKeyCheckName, Reason: "A mirror setting points Mix at a Feed, but Mix verifies hexpm with Hex.pm's own keys, and so rejects a Feed, until user-level Hex configuration holds the Feed's public key. That configuration was not read. To set it: mix hex.repo add hexpm <feed> --fetch-public-key <fingerprint> --auth-key <key> --no-oauth-exchange."})
+	}
+	if !trustedMirrorNamesFeed(domain, environment) {
 		result.add(files.rebarRouteChecks...)
 	}
 	result.checks = uniqueChecks(result.checks)
@@ -388,6 +401,11 @@ func mirrorFeed(domain packageClientDomain, settings hexSettings, otherwise *Fee
 		}
 	}
 	return otherwise
+}
+
+func trustedMirrorNamesFeed(domain packageClientDomain, settings hexSettings) bool {
+	mirror, trusted, ok := settings.mirror()
+	return ok && trusted && !mirror.dynamic && namesFeed(domain, mirror)
 }
 
 func namesFeed(domain packageClientDomain, value hexValue) bool {

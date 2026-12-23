@@ -254,7 +254,7 @@ func tokenWiringHint(protocol ArtifactProtocol) string {
 	case ProtocolPyPI:
 		return "pip: PIP_INDEX_URL=https://__token__:${MAZE_TOKEN}@<host>/<organization>/<feed>/simple/; uv: UV_INDEX_PACKAGEMAZE_USERNAME=__token__ and UV_INDEX_PACKAGEMAZE_PASSWORD=${MAZE_TOKEN}; Poetry: poetry config http-basic.packagemaze __token__ \"${MAZE_TOKEN}\""
 	case ProtocolHex:
-		return "Mix: mix hex.repo set hexpm --url https://<host>/<organization>/<feed> --auth-key \"${MAZE_TOKEN}\" --no-oauth-exchange; Rebar3: HEX_REPOS_KEY=${MAZE_TOKEN}, with the Feed as the only repository"
+		return "Mix: mix hex.repo add hexpm https://<host>/<organization>/<feed> --fetch-public-key <fingerprint> --auth-key \"${MAZE_TOKEN}\" --no-oauth-exchange; Rebar3: HEX_REPOS_KEY=${MAZE_TOKEN}, with the Feed as the only repository"
 	default:
 		return "see the Feed's Setup Instructions for the client's credential variable"
 	}

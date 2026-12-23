@@ -19,6 +19,9 @@ var (
 type hexWorkflows struct {
 	reading
 	used bool
+	// mixKeyUnknown says a job points Mix at a Feed through a mirror variable
+	// and sets no public key in its script.
+	mixKeyUnknown bool
 }
 
 func commandClients(run string) hexClients {
@@ -29,11 +32,11 @@ func commandClients(run string) hexClients {
 // and the repositories its steps add. project holds the settings of mix.exs,
 // which a job's environment overrides, and
 // committedFeed is the Feed the repository's own files choose.
-func readHexWorkflows(p *project, domain packageClientDomain, project hexSettings, committedFeed *Feed) hexWorkflows {
+func readHexWorkflows(p *project, domain packageClientDomain, project hexSettings, committedFeed *Feed, rebarKeyMissing bool) hexWorkflows {
 	var result hexWorkflows
 	files, _ := p.matching(path.Join(".github", "workflows"), isWorkflowFile)
 	for _, file := range files {
-		result.readWorkflow(file, domain, project, committedFeed)
+		result.readWorkflow(file, domain, project, committedFeed, rebarKeyMissing)
 	}
 	return result
 }
@@ -43,7 +46,7 @@ func workflowHexSettings(source string, env any, scope string) hexSettings {
 	return hexVariableSettings(source, "hex", func(name string) string { return asString(variables[name]) }, func(name string) string { return name + scope })
 }
 
-func (w *hexWorkflows) readWorkflow(file projectFile, domain packageClientDomain, project hexSettings, committedFeed *Feed) {
+func (w *hexWorkflows) readWorkflow(file projectFile, domain packageClientDomain, project hexSettings, committedFeed *Feed, rebarKeyMissing bool) {
 	workflow := asMap(parseYAML(file.content))
 	outer := workflowHexSettings(file.path, workflow["env"], "")
 	w.readScope(domain, outer, hexClients{})
@@ -73,7 +76,10 @@ func (w *hexWorkflows) readWorkflow(file projectFile, domain packageClientDomain
 			}
 			w.readCommands(file.path, domain, run, scope, jobScript, effective, exchangeSettled)
 			if clients.any() {
-				w.add(hexRouteChecks(domain, effective, clients, committedFeed, exchangeSettled)...)
+				w.add(hexRouteChecks(domain, effective, clients, committedFeed, exchangeSettled, rebarKeyMissing)...)
+				if clients.mix && trustedMirrorNamesFeed(domain, effective) && !scriptSetsPublicKey(jobScript) {
+					w.mixKeyUnknown = true
+				}
 			}
 		}
 	}
@@ -84,7 +90,7 @@ func (w *hexWorkflows) readScope(domain packageClientDomain, settings hexSetting
 		return
 	}
 	w.used = true
-	w.merge(hexSettingReading(domain, settings, clients, true, false))
+	w.merge(hexSettingReading(domain, settings, clients, true, false, false))
 }
 
 // readCommands finds literal keys and repository URLs in a step's script.
@@ -155,20 +161,37 @@ func (w *hexWorkflows) readRepositoryCommand(source string, domain packageClient
 	if strings.Contains(name, ":") || hasShellOrWorkflowExpression(name) {
 		name = ""
 	}
-	feed := w.hexRepository(domain, hexValue{source: source, client: client, setting: setting + scope, raw: url, repository: name}, true, true)
+	keyed := scriptSetsPublicKey(jobScript)
+	if parent, _, _ := strings.Cut(arguments[1], ":"); client == "rebar3" && parent == hexDefaultRepoName {
+		declaration, _ := domain.declaration(source, client, ProtocolHex, setting+scope, url)
+		w.declare(declaration)
+		if declaration.Feed != nil {
+			w.add(rebarIgnoredURLCheck(declaration, arguments[1]))
+		}
+		return
+	}
+	feed := w.hexRepository(domain, hexValue{source: source, client: client, setting: setting + scope, raw: url, repository: name}, keyed, true)
 	if feed != nil && client == "mix" && arguments[1] == hexDefaultRepoName && options["--auth-key"] != "" && !exchangeSettled {
 		w.add(hexExchangeChecks(domain, effective, source, command+" --auth-key"+scope, *feed)...)
 	}
-	if feed == nil || arguments[0] != "add" || strings.Contains(jobScript, "--public-key") || strings.Contains(jobScript, "--fetch-public-key") {
+	if feed == nil || keyed {
 		return
+	}
+	fix := "Add --fetch-public-key with the Feed's fingerprint."
+	if arguments[0] == "set" {
+		fix = "Add --public-key with the path of the Feed's public key file; set does not take --fetch-public-key."
 	}
 	safeSource := servertext.Line(source)
 	w.add(check(
 		"client_config_incomplete",
 		StatusWarning,
 		fmt.Sprintf("%s runs %s without a public key for Feed %s, so the client cannot verify the Feed's registry.", safeSource, servertext.Line(setting+scope), feed.Slug()),
-		fmt.Sprintf("Add --fetch-public-key with the Feed's fingerprint. See %s", DocsHexRepositories),
+		fix+" See "+DocsHexRepositories,
 	).at(safeSource).forFeed(*feed))
+}
+
+func scriptSetsPublicKey(script string) bool {
+	return strings.Contains(script, "--public-key") || strings.Contains(script, "--fetch-public-key")
 }
 
 // shellCommands splits a script into commands and words well enough to read

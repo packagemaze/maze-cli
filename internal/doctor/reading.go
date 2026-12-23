@@ -7,6 +7,8 @@ import "fmt"
 type reading struct {
 	declarations []Declaration
 	checks       []Check
+	// hex says this came from a Hex project.
+	hex bool
 }
 
 func (r *reading) declare(declaration Declaration) {
@@ -20,6 +22,7 @@ func (r *reading) add(checks ...Check) {
 func (r *reading) merge(other reading) {
 	r.declarations = append(r.declarations, other.declarations...)
 	r.checks = append(r.checks, other.checks...)
+	r.hex = r.hex || other.hex
 }
 
 func wrongRegistryCheck(declaration Declaration, expected string, why string) Check {

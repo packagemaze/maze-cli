@@ -140,6 +140,9 @@ type Report struct {
 	NotChecked    []NotChecked  `json:"not_checked,omitempty"`
 	NextStep      string        `json:"next_step"`
 	Docs          []string      `json:"docs"`
+
+	// hex says Hex files or settings were read.
+	hex bool
 }
 
 func (r Report) Failed() bool {

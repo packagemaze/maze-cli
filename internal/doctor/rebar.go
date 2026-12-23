@@ -10,6 +10,8 @@ import (
 type rebarConfig struct {
 	reading
 	feed *Feed
+	// hexpmKeyed says hexpm has a public key that Rebar3 uses.
+	hexpmKeyed bool
 	// routeChecks hold only while no trusted mirror sends hexpm to a Feed.
 	routeChecks []Check
 	dynamic     []string
@@ -25,7 +27,7 @@ func readRebarConfig(file projectFile, domain packageClientDomain) rebarConfig {
 		config.dynamic = append(config.dynamic, fmt.Sprintf("%s could not be read as Erlang terms, so its Hex settings were not determined.", safePath))
 		return config
 	}
-	cdnIsFeed := false
+	cdn := ""
 	for _, term := range terms {
 		tuple, ok := term.(erlangTuple)
 		if !ok || len(tuple) != 2 {
@@ -33,20 +35,57 @@ func readRebarConfig(file projectFile, domain packageClientDomain) rebarConfig {
 		}
 		switch tuple[0] {
 		case erlangAtom("rebar_packages_cdn"):
-			if raw := asString(tuple[1]); raw != "" {
-				if feed := config.hexRepository(domain, hexValue{source: file.path, client: "rebar3", setting: "rebar_packages_cdn", raw: raw, repository: hexDefaultRepoName}, true, true); feed != nil {
-					cdnIsFeed = true
-					config.useFeed(*feed)
-				}
-			}
+			cdn = asString(tuple[1])
 		case erlangAtom("hex"):
 			config.readRepositories(file.path, domain, asList(tuple[1]))
 		}
 	}
-	if cdnIsFeed {
+	if cdn == "" {
+		return config
+	}
+	const setting = "rebar_packages_cdn"
+	feed := config.hexRepository(domain, hexValue{source: file.path, client: "rebar3", setting: setting, raw: cdn, repository: hexDefaultRepoName}, config.hexpmKeyed, true)
+	if feed != nil {
+		config.useFeed(*feed)
 		config.routeChecks = nil
+		if !config.hexpmKeyed {
+			config.add(rebarMirrorKeyCheck(safePath, setting, *feed))
+		}
 	}
 	return config
+}
+
+// rebarHasUsableKey says a repository is verified with its own public key.
+// Rebar3 reads repo_public_key only when the repository has no root keys, and
+// the default hexpm brings Hex.pm's root keys unless the list replaces it or
+// the entry clears them.
+func rebarHasUsableKey(repository map[string]any, inheritsRootKeys bool) bool {
+	rootKeys, set := repository["repo_root_keys"]
+	cleared := rootKeys == erlangAtom("undefined")
+	return asString(repository["repo_public_key"]) != "" && (cleared || !set && !inheritsRootKeys)
+}
+
+// rebarMirrorKeyCheck reports a Feed that stands in for hexpm while Rebar3
+// would still verify it with Hex.pm's keys.
+func rebarMirrorKeyCheck(source string, setting string, feed Feed) Check {
+	return check(
+		"client_config_incomplete",
+		StatusWarning,
+		fmt.Sprintf("%s points %s at Feed %s, but rebar.config gives hexpm no public key of the Feed that Rebar3 would use, so Rebar3 checks it against Hex.pm's keys and rejects its registry.", source, setting, feed.Slug()),
+		fmt.Sprintf("Add {hex, [{repos, replace, [#{name => <<\"hexpm\">>, repo_public_key => <<\"...\">>}]}]} with the Feed's public key to rebar.config. Without replace, Rebar3 keeps Hex.pm's keys. See %s", DocsRebar3Hex),
+	).at(source).forFeed(feed)
+}
+
+// rebarIgnoredURLCheck reports a URL written for hexpm, which Rebar3 sets
+// itself.
+func rebarIgnoredURLCheck(declaration Declaration, name string) Check {
+	feed := *declaration.Feed
+	return check(
+		"registry_route_bypasses_packagemaze",
+		StatusFail,
+		fmt.Sprintf("%s sets %s to Feed %s, but Rebar3 ignores the URL of a repository named %s, so its packages do not come from the Feed.", declaration.Source, declaration.Setting, feed.Slug(), servertext.Line(name)),
+		fmt.Sprintf("Give the repository a name of its own, with repo_url %s/repos/<name> and the Feed's repo_public_key. See %s", feed.HexRepositoryURL(), DocsRebar3Hex),
+	).at(declaration.Source).forFeed(feed)
 }
 
 func (c *rebarConfig) useFeed(feed Feed) {
@@ -106,13 +145,15 @@ func (c *rebarConfig) readRepositories(source string, domain packageClientDomain
 		// the one written here.
 		if parent, _, _ := strings.Cut(name, ":"); parent == hexDefaultRepoName {
 			keepsHexpm = true
-			if ignored, _, ok := domain.feedFromURL(url.raw); ok {
-				c.routeChecks = append(c.routeChecks, check(
-					"registry_route_bypasses_packagemaze",
-					StatusFail,
-					fmt.Sprintf("%s sets %s to Feed %s, but Rebar3 ignores repo_url on a repository named %s, so its packages do not come from the Feed.", safeSource, url.setting, ignored.Slug(), servertext.Line(name)),
-					fmt.Sprintf("Give the repository a name of its own, with repo_url %s/repos/<name>, or set {rebar_packages_cdn, \"%s\"} to replace hexpm. See %s", ignored.HexRepositoryURL(), ignored.HexRepositoryURL(), DocsRebar3Hex),
-				).at(safeSource).forFeed(ignored))
+			if name == hexDefaultRepoName && rebarHasUsableKey(repository, !replace) {
+				c.hexpmKeyed = true
+			}
+			if url.raw != "" {
+				declaration, _ := domain.declaration(source, url.client, ProtocolHex, url.setting, url.raw)
+				c.declare(declaration)
+				if declaration.Feed != nil {
+					c.routeChecks = append(c.routeChecks, rebarIgnoredURLCheck(declaration, name))
+				}
 			}
 			continue
 		}
@@ -123,7 +164,16 @@ func (c *rebarConfig) readRepositories(source string, domain packageClientDomain
 		if !strings.Contains(name, ":") {
 			url.repository = name
 		}
-		if found := c.hexRepository(domain, url, true, true); found != nil {
+		keyed := rebarHasUsableKey(repository, false)
+		if found := c.hexRepository(domain, url, keyed, true); found != nil {
+			if !keyed && repository["repo_verify"] != erlangAtom("false") {
+				c.add(check(
+					"client_config_incomplete",
+					StatusWarning,
+					fmt.Sprintf("%s gives %s no public key that Rebar3 would use, so Rebar3 cannot verify Feed %s unless user-level configuration holds the key.", safeSource, label, found.Slug()),
+					fmt.Sprintf("Set repo_public_key to the Feed's public key and leave repo_root_keys out. See %s", DocsRebar3Hex),
+				).at(safeSource).forFeed(*found))
+			}
 			if feed == nil {
 				feed = found
 			}

@@ -16,6 +16,7 @@ const (
 	maxListedLockRepos  = 8
 	hexDefaultRepoName  = "hexpm"
 	hexDynamicCheckName = "hex_dynamic_config"
+	hexKeyCheckName     = "hex_public_key"
 )
 
 // mixLockRepository matches the repository name near the end of one mix.lock
@@ -29,6 +30,10 @@ type hexFiles struct {
 	mixProjects      []hexSettings
 	rebarFeed        *Feed
 	rebarRouteChecks []Check
+	// rebarKeyed says a rebar.config gives hexpm a public key Rebar3 uses, and
+	// rebarUnknown that one could not be read in full.
+	rebarKeyed   bool
+	rebarUnknown bool
 }
 
 // readHexFiles reads every mix.exs and rebar.config from the directory up to
@@ -63,15 +68,17 @@ func readHexFiles(p *project, domain packageClientDomain) hexFiles {
 			config := readRebarConfig(file, domain)
 			dynamic = append(dynamic, config.dynamic...)
 			files.merge(config.reading)
+			files.rebarKeyed = files.rebarKeyed || config.hexpmKeyed
+			files.rebarUnknown = files.rebarUnknown || len(config.dynamic) > 0
 			files.rebarRouteChecks = append(files.rebarRouteChecks, config.routeChecks...)
 			if files.rebarFeed == nil {
 				files.rebarFeed = config.feed
 			}
 		} else if outcome == readSkipped {
-			files.clients.rebar3 = true
+			files.clients.rebar3, files.rebarUnknown = true, true
 		}
 		if _, err := fs.Stat(p.fsys, path.Join(dir, "rebar.config.script")); err == nil {
-			files.clients.rebar3 = true
+			files.clients.rebar3, files.rebarUnknown = true, true
 			dynamic = append(dynamic, fmt.Sprintf("%s is Erlang code that can change rebar.config; it was not run or read.", servertext.Line(path.Join(dir, "rebar.config.script"))))
 		}
 	}
