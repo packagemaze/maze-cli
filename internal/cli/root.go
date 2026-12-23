@@ -326,7 +326,7 @@ func newDoctorCommand(authDeps auth.Dependencies, doctorDeps doctor.Dependencies
 	command := &cobra.Command{
 		Use:   "doctor",
 		Short: "Diagnose a repository's PackageMaze setup without changing it",
-		Long: "Read the repository's package-client configuration (.npmrc, .yarnrc.yml, bunfig.toml, pnpm-workspace.yaml, package.json, requirements files, pip.conf, pyproject.toml, uv.toml, Pipfile, and GitHub workflows using packagemaze/setup-maze), " +
+		Long: "Read the repository's package-client configuration (.npmrc, .yarnrc.yml, bunfig.toml, pnpm-workspace.yaml, package.json, requirements files, pip.conf, pyproject.toml, uv.toml, Pipfile, mix.exs, mix.lock, rebar.config, and GitHub workflows using packagemaze/setup-maze or Hex settings), " +
 			"say which PackageMaze Feed it points at or that none does, and check each setting's shape against the Feed's URLs.\n\n" +
 			"With a Token (MAZE_TOKEN, or a profile maze auth login saved), make one read-only request per Feed to prove the Token is accepted for reads. " +
 			"The command writes nothing, prints no Token value, and contacts only the PackageMaze Package Client Domain. It exits non-zero only when a check failed.",

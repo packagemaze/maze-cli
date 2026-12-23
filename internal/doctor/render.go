@@ -174,6 +174,8 @@ func protocolLabel(protocol ArtifactProtocol) string {
 		return "npm"
 	case ProtocolPyPI:
 		return "PyPI"
+	case ProtocolHex:
+		return "Hex"
 	default:
 		return "protocol not determined"
 	}

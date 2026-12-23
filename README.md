@@ -495,10 +495,11 @@ exit code is non-zero only when a check failed.
 It reads the committed package-client configuration in the directory and its
 parents up to the repository root: `.npmrc`, `.yarnrc.yml`, `bunfig.toml`,
 `pnpm-workspace.yaml`, `package.json` (`publishConfig`), `requirements*.txt`,
-`pip.conf`, `pyproject.toml` (uv, Poetry, PDM), `uv.toml`, `Pipfile`, and
-`.github/workflows/*.yml` steps that use `packagemaze/setup-maze`. It also reads
-index variables such as `PIP_INDEX_URL` and `NPM_CONFIG_REGISTRY`. From those
-it says which Feed the repository points at, or that none does.
+`pip.conf`, `pyproject.toml` (uv, Poetry, PDM), `uv.toml`, `Pipfile`,
+`mix.exs`, `mix.lock`, `rebar.config`, and `.github/workflows/*.yml` steps that
+use `packagemaze/setup-maze` or Hex settings. It also reads index variables such
+as `PIP_INDEX_URL` and `NPM_CONFIG_REGISTRY`, and in a Hex project the `HEX_`
+variables. From those it says which Feed the repository points at, or that none does.
 
 Every check has a stable `code`, a `status` (`pass`, `warning`, `fail`), a
 `summary` of what was observed, and a `remediation` naming the next step. The
@@ -522,7 +523,8 @@ checks are Feed Doctor's vocabulary applied locally:
 With a Token set, the command makes one read-only request per configured Feed,
 exactly as that Feed's package client would: `GET <Feed Base URL>-/whoami` with
 the Token as a Bearer credential for npm Feeds, `GET <Feed Base URL>simple/`
-with `__token__` Basic credentials for PyPI Feeds. The answer proves the Token
+with `__token__` Basic credentials for PyPI Feeds, `GET <Feed Base URL>public_key`
+with the Token as the whole `Authorization` value for Hex Feeds. The answer proves the Token
 is accepted for reads (`read_token_ready`), rejected
 (`read_token_rejected`), paused (`read_token_paused`), or that no Feed answers
 at that address (`feed_not_found`). PackageMaze deliberately does not tell
@@ -533,6 +535,35 @@ Organization's identity provider once, and the report gives PackageMaze's own
 sentence saying so, on one line, with any Token value redacted. `--offline` skips the request
 and reads no saved profile unless `--profile` names one.
 
+### Hex projects
+
+For Mix (Hex 2.8.0 or later) and Rebar3 (3.28.1 or later, with `rebar3_hex`
+7.5.1 or later), `maze doctor` checks:
+
+- repository URLs: a Hex repository is the Feed URL without a trailing slash,
+  and its API is that URL followed by `/api`;
+- mirror settings: `HEX_TRUSTED_MIRROR_URL` wins over `HEX_MIRROR`, so setting
+  both is fine, but a Feed set only as `HEX_MIRROR` fails because Mix sends that
+  kind of mirror no Token;
+- a `HEX_REPOS_KEY` that Mix would exchange at hex.pm because `HEX_API_URL` is
+  not set;
+- `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN`, and their `mix.exs` and
+  `rebar.config` forms, reported as `registry_verification_disabled`;
+- literal keys in `mix.exs`, `rebar.config`, and workflows. A reference such as
+  `${{ secrets.HEX_API_KEY }}` is correct and is not reported;
+- repositories in `rebar.config` that let Rebar3 take packages from elsewhere.
+
+`mix.exs` is code and is never run: only literal values in its `hex:` list are
+read, and the report lists anything computed under `not_checked`. `mix.lock`
+names repositories, not URLs, and a mirror keeps the name `hexpm`, so the
+report never says where a locked package came from. Repositories saved with
+`mix hex.repo add` are user-level configuration and are not read.
+
+When the Token is accepted, the report gives the `SHA256:` fingerprint of the
+Feed's public key, in the form `--fetch-public-key` expects. A Hex Feed answers
+the same way for a refused Token and for a Feed that does not exist, so the
+report names both possibilities.
+
 Security notes specific to `maze doctor`:
 
 - It never writes a file and never prints a Token value. URLs are printed
@@ -542,8 +573,8 @@ Security notes specific to `maze doctor`:
   stacks). A URL on any other host is reported as not PackageMaze and is never
   requested.
 - It does not read user-level client configuration (`~/.npmrc`, pip or uv
-  credentials, Poetry's auth store); the report lists that under
-  `not_checked`.
+  credentials, Poetry's auth store, `~/.hex/hex.config`); the report lists that
+  under `not_checked`.
 
 ## GitHub Actions
 

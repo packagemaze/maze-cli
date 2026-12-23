@@ -132,7 +132,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 	checks = append(checks, crossChecks(feeds, scan)...)
 	results := lookUpTokens(resolved, feeds, deps)
 	resolved.Tokens = tokenValues(results)
-	token := readTokenStatus(deps.Env, resolved.TokenEnv, results)
+	token := readTokenStatus(deps.Env, resolved.TokenEnv, results, feeds)
 	checks = append(checks, tokenChecks(token, results, feeds)...)
 
 	notChecked := project.notes
@@ -232,6 +232,8 @@ func scanProject(project *project, domain packageClientDomain, env ci.LookupEnv)
 	}
 	scan.merge(readWorkflows(project, domain))
 	scan.merge(readEnvironment(env, domain))
+	scan.merge(scanHex(project, domain, env))
+	settleSetupMazeProtocols(scan.declarations)
 	return scan
 }
 
@@ -274,7 +276,7 @@ func crossChecks(feeds []FeedReport, scan *projectScan) []Check {
 	for _, feed := range feeds {
 		byProtocol[feed.Protocol] = append(byProtocol[feed.Protocol], feed)
 	}
-	for _, protocol := range []ArtifactProtocol{ProtocolNpm, ProtocolPyPI} {
+	for _, protocol := range []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolHex} {
 		group := byProtocol[protocol]
 		if len(group) < 2 {
 			continue
@@ -330,6 +332,16 @@ func protocolConflictChecks(declarations []Declaration) []Check {
 	var checks []Check
 	for _, slug := range sortedKeys(sources) {
 		byProtocol := sources[slug]
+		if hex := byProtocol[ProtocolHex]; len(hex) > 0 && len(byProtocol) > 1 {
+			others := slices.Concat(byProtocol[ProtocolNpm], byProtocol[ProtocolPyPI])
+			checks = append(checks, Check{
+				Code:        "feed_protocol_conflict",
+				Status:      StatusWarning,
+				Summary:     fmt.Sprintf("Hex clients (%s) and clients of another Artifact Protocol (%s) both point at Feed %s, but a Feed serves one Artifact Protocol.", strings.Join(hex, ", "), strings.Join(others, ", "), slug),
+				Remediation: "Give each Artifact Protocol its own Feed and point each client at the matching one.",
+				Feed:        slug,
+			})
+		}
 		if len(byProtocol[ProtocolNpm]) == 0 || len(byProtocol[ProtocolPyPI]) == 0 {
 			continue
 		}
@@ -444,6 +456,10 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 		checks = append(checks, probeCheck(outcome.result, feed.Feed, outcome.protocol, outcome.source))
 		switch outcome.result.Outcome {
 		case ProbeTokenRejected:
+			if outcome.protocol == ProtocolHex {
+				notes = append(notes, NotChecked{Check: "token_rejection_reason", Reason: "A Hex Feed gives the same answer for a refused Token and for a Feed that does not exist, so maze doctor cannot tell which it was."})
+				continue
+			}
 			notes = append(notes, NotChecked{Check: "token_rejection_reason", Reason: "PackageMaze does not tell package clients why a Token was rejected, so maze doctor cannot distinguish an expired, revoked, wrong-Feed, or read-less Token."})
 		case ProbeUnreachable, ProbeThrottled:
 			for _, remaining := range feeds[position+1:] {
@@ -457,7 +473,8 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 
 // probeFeed probes with the protocol the configuration implies; when no client
 // file told us which, it asks as an npm client first and as a PyPI client only
-// if no npm Feed answers at that address.
+// if no npm Feed answers at that address. A Hex Feed never says that it does not
+// exist, so the last question, as a Hex client, counts only when it is accepted.
 func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string) (ProbeResult, ArtifactProtocol) {
 	if feed.Protocol != ProtocolUnknown {
 		return prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: feed.Protocol, Token: token}), feed.Protocol
@@ -466,7 +483,13 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 	if result.Outcome != ProbeFeedNotFound {
 		return result, ProtocolNpm
 	}
-	return prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolPyPI, Token: token}), ProtocolPyPI
+	result = prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolPyPI, Token: token})
+	if result.Outcome == ProbeFeedNotFound {
+		if hex := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolHex, Token: token}); hex.Outcome == ProbeAccepted {
+			return hex, ProtocolHex
+		}
+	}
+	return result, ProtocolPyPI
 }
 
 func standardNotChecked() []NotChecked {

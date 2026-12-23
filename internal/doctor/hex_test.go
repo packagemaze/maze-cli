@@ -1,0 +1,445 @@
+package doctor
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const (
+	fixtureHexURL = "https://pkg.packagemaze.com/acme/hex"
+	// ssh-keygen -lf printed this fingerprint for the key below.
+	fixtureHexFingerprint = "SHA256:bksi0yyrrgI167e97NrXT/PAQ/YkK6Pay+OkeOVrkMU"
+	fixtureHexPublicKey   = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0dSqZRcDaL9WrdDj7xC7
+yXFAbpuEalme3xB2zfnVu+4A6FAg+eT3UT/D8nLJIohOR25kNtB/OmwZa3GoqAxz
+cjbdwNDGu7ARtCELmryb+wyN8Fw6ucdy2TU4tqutOAtV3XzUyulO8AhDcL6/7KkZ
+k4hKoRCRDtFJ07BbgJTIPE1vicJv+ES8WIBv+OcNP+z5bhNPopfVI8Oq4M6YwWSR
+SVdvhdckc4JU7jlExjgjcMn3k91ohB2PtFJIkZ98QQPFZdp166dZt1m9ZSbI2Rs+
+Chk08mREZ9s1ErEji9Hy5jeIOQJspOAXI1pRTAfk/7U0gnBIO53mE/Qid8HBB8P/
+sQIDAQAB
+-----END PUBLIC KEY-----
+`
+	fixtureHexPKCS1Key = `-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEA0dSqZRcDaL9WrdDj7xC7yXFAbpuEalme3xB2zfnVu+4A6FAg+eT3
+UT/D8nLJIohOR25kNtB/OmwZa3GoqAxzcjbdwNDGu7ARtCELmryb+wyN8Fw6ucdy
+2TU4tqutOAtV3XzUyulO8AhDcL6/7KkZk4hKoRCRDtFJ07BbgJTIPE1vicJv+ES8
+WIBv+OcNP+z5bhNPopfVI8Oq4M6YwWSRSVdvhdckc4JU7jlExjgjcMn3k91ohB2P
+tFJIkZ98QQPFZdp166dZt1m9ZSbI2Rs+Chk08mREZ9s1ErEji9Hy5jeIOQJspOAX
+I1pRTAfk/7U0gnBIO53mE/Qid8HBB8P/sQIDAQAB
+-----END RSA PUBLIC KEY-----
+`
+	fixtureECPublicKey = `-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE3lGq1HRtWRlnZ+d/Sl5Pf1OwoLbD
+aiUeorTNPVGQgwS9BJHMzQ8o88v8P93LzzvK9xrmFGrk6tj0/zKqw+yLiw==
+-----END PUBLIC KEY-----
+`
+)
+
+func mixProjectWith(hex string) string {
+	return `defmodule Demo.MixProject do
+  use Mix.Project
+
+  def project do
+    [app: :demo, version: "0.1.0", deps: deps(), hex: hex()]
+  end
+
+  defp hex do
+    [` + hex + `]
+  end
+
+  defp deps, do: [{:plug, "~> 1.0"}, {:foo, "~> 1.0", hex: :foo_pkg}]
+end
+`
+}
+
+func offlineHexReport(t *testing.T, files map[string]string, env map[string]string) Report {
+	t.Helper()
+	return runDoctor(t, Config{Dir: writeFixture(t, files), Offline: true}, env, &fakeProber{})
+}
+
+func requireSummary(t *testing.T, item Check, parts ...string) {
+	t.Helper()
+	for _, part := range parts {
+		if !strings.Contains(item.Summary, part) {
+			t.Fatalf("summary %q lacks %q", item.Summary, part)
+		}
+	}
+}
+
+func TestHexFingerprintMatchesSSHKeygen(t *testing.T) {
+	for name, content := range map[string]string{"spki": fixtureHexPublicKey, "pkcs1": fixtureHexPKCS1Key} {
+		key, err := readHexPublicKey(strings.NewReader(content))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := hexFingerprint(key); got != fixtureHexFingerprint {
+			t.Fatalf("%s fingerprint = %s", name, got)
+		}
+	}
+}
+
+func TestReadHexPublicKeyRefusesAnythingElse(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":     "",
+		"html":      "<html>pm_body_secret</html>",
+		"ecdsa":     fixtureECPublicKey,
+		"two keys":  fixtureHexPublicKey + fixtureHexPublicKey,
+		"bad der":   "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
+		"oversized": fixtureHexPublicKey + strings.Repeat(" ", maxHexPublicKeyBytes),
+	} {
+		if key, err := readHexPublicKey(strings.NewReader(body)); err == nil || key != nil {
+			t.Fatalf("%s was accepted", name)
+		} else if strings.Contains(err.Error(), "pm_body_secret") {
+			t.Fatalf("%s error quotes the body: %v", name, err)
+		}
+	}
+}
+
+func TestHTTPProberReadsAHexFeedsPublicKey(t *testing.T) {
+	var authorization []string
+	body, status := fixtureHexPublicKey, http.StatusOK
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || request.URL.Path != "/acme/hex/public_key" {
+			t.Errorf("request = %s %s", request.Method, request.URL.Path)
+		}
+		authorization = append(authorization, request.Header.Get("Authorization"))
+		writer.WriteHeader(status)
+		_, _ = writer.Write([]byte(body))
+	}))
+	defer server.Close()
+	domain, err := newPackageClientDomain(server.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := func() ProbeResult {
+		return NewHTTPProber(server.Client(), true).Probe(context.Background(), ProbeRequest{Feed: domain.feed("acme", "hex"), Protocol: ProtocolHex, Token: "pm_good"})
+	}
+	if result := probe(); result.Outcome != ProbeAccepted || result.Fingerprint != fixtureHexFingerprint {
+		t.Fatalf("result = %#v", result)
+	}
+	if len(authorization) != 1 || authorization[0] != "pm_good" {
+		t.Fatalf("Authorization = %q, want the bare Token once", authorization)
+	}
+	body = "<html>sign in</html>"
+	if result := probe(); result.Outcome != ProbeUnexpected || result.Err == nil || strings.Contains(result.Err.Error(), "sign in") {
+		t.Fatalf("a page passed as a key: %#v", result)
+	}
+	for _, refused := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		status, body = refused, "{}"
+		if result := probe(); result.Outcome != ProbeTokenRejected || result.StatusCode != refused {
+			t.Fatalf("HTTP %d result = %#v", refused, result)
+		}
+	}
+}
+
+func TestHTTPProberDoesNotFollowAHexRedirect(t *testing.T) {
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the redirect target was contacted")
+	}))
+	defer elsewhere.Close()
+	server := httptest.NewServer(http.RedirectHandler(elsewhere.URL, http.StatusFound))
+	defer server.Close()
+	domain, err := newPackageClientDomain(server.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := NewHTTPProber(server.Client(), true).Probe(context.Background(), ProbeRequest{Feed: domain.feed("acme", "hex"), Protocol: ProtocolHex, Token: "pm_good"})
+	if result.Outcome != ProbeUnexpected || result.StatusCode != http.StatusFound {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestHealthyMixProjectPassesAndReportsTheFingerprint(t *testing.T) {
+	dir := writeFixture(t, map[string]string{"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `", api_url: "` + fixtureHexURL + `/api"`)})
+	prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolHex: {Outcome: ProbeAccepted, StatusCode: 200, Fingerprint: fixtureHexFingerprint}}}
+	report := runDoctor(t, Config{Dir: dir}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
+	if report.Status != StatusPass || len(report.Feeds) != 1 || report.Feeds[0].Protocol != ProtocolHex {
+		t.Fatalf("status = %q, feeds = %#v, checks %v", report.Status, report.Feeds, codes(report))
+	}
+	if len(prober.requests) != 1 || prober.requests[0].Protocol != ProtocolHex {
+		t.Fatalf("requests = %#v", prober.requests)
+	}
+	requireSummary(t, requireCode(t, report, "read_token_ready", StatusPass), fixtureHexFingerprint, fixtureHexURL+"/public_key")
+}
+
+func TestRefusedHexProbeDoesNotSayWhich(t *testing.T) {
+	dir := writeFixture(t, map[string]string{"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `"`)})
+	prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolHex: {Outcome: ProbeTokenRejected, StatusCode: 404}}}
+	report := runDoctor(t, Config{Dir: dir}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
+	requireSummary(t, requireCode(t, report, "read_token_rejected", StatusFail), "Either the Token cannot read that Feed or no such Feed exists")
+	forbidCode(t, report, "feed_not_found")
+	requireNotChecked(t, report, "token_rejection_reason", "cannot tell which")
+}
+
+func TestExplicitFeedCountsAsHexOnlyWhenAccepted(t *testing.T) {
+	missing := ProbeResult{Outcome: ProbeFeedNotFound, StatusCode: 404}
+	for name, test := range map[string]struct {
+		hex  ProbeResult
+		code string
+	}{
+		"accepted": {ProbeResult{Outcome: ProbeAccepted, StatusCode: 200}, "read_token_ready"},
+		"refused":  {ProbeResult{Outcome: ProbeTokenRejected, StatusCode: 401}, "feed_not_found"},
+	} {
+		prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: missing, ProtocolHex: test.hex}}
+		report := runDoctor(t, Config{Dir: writeFixture(t, nil), Feed: "acme/hex"}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
+		if got := codes(report); !strings.Contains(strings.Join(got, " "), test.code) {
+			t.Fatalf("%s: checks = %v", name, got)
+		}
+	}
+}
+
+func TestMixSettingsAreReadOnlyFromLiteralCode(t *testing.T) {
+	report := offlineHexReport(t, map[string]string{"mix.exs": `defmodule Demo.MixProject do
+  # hex: [trusted_mirror_url: "` + fixtureHexURL + `"]
+  @moduledoc """
+  hex: [api_key: "in-the-docs"]
+  """
+  @sigil ~s(hex: [api_key: "in-a-sigil"])
+  def project, do: [app: :demo, aliases: [hex: ["deps.get"]], hex: [
+    mirror_url: System.get_env("MIRROR"),
+    api_url: "https://#{host()}/api",
+    unsafe_registry: false
+  ]]
+end
+`}, nil)
+	if report.Status != StatusNotSetUp || len(report.Checks) != 0 || len(report.Configuration) != 0 {
+		t.Fatalf("report = %v %#v", codes(report), report.Configuration)
+	}
+	requireNotChecked(t, report, "hex_dynamic_config", "hex.mirror_url from code")
+	requireNotChecked(t, report, "hex_dynamic_config", "hex.api_url from code")
+}
+
+func TestMixLockNamesRepositoriesWithoutAConclusion(t *testing.T) {
+	report := offlineHexReport(t, map[string]string{
+		"mix.exs": "defmodule Demo.MixProject do\n  def project, do: [app: :demo]\nend\n",
+		"mix.lock": `%{
+  "plug": {:hex, :plug, "1.0.0", "aa", [:mix], [{:mime, "~> 1.0", [hex: :mime, repo: "nested", optional: false]}], "hexpm", "bb"},
+  "own": {:hex, :own, "1.0.0", "aa", [:mix], [], "acme", "bb"},
+  "git": {:git, "https://example.test/x.git", "abc", []},
+}
+`,
+	}, nil)
+	if report.Status != StatusNotSetUp || len(report.Checks) != 0 {
+		t.Fatalf("checks = %v", codes(report))
+	}
+	requireNotChecked(t, report, "hex_package_origin", "mix.lock names repositories (acme, hexpm), not their URLs. A mirror setting keeps the name hexpm.")
+	requireNotChecked(t, report, "hex_user_config", "were not read")
+}
+
+func TestUmbrellaAppsAreReadAsSeparateProjects(t *testing.T) {
+	files := map[string]string{
+		"mix.exs":           `defmodule U do def project, do: [apps_path: "apps", hex: [trusted_mirror_url: "` + fixtureHexURL + `"]] end`,
+		"apps/web/mix.exs":  `defmodule W do def project, do: [app: :web, hex: [api_key: "abc-literal"]] end`,
+		"apps/core/mix.exs": `defmodule C do def project, do: [app: :core, hex: [mirror_url: "` + fixtureHexURL + `"]] end`,
+	}
+	root := writeFixture(t, files)
+	report := runDoctor(t, Config{Dir: root, Offline: true}, nil, &fakeProber{})
+	if got := requireCode(t, report, "client_config_contains_credentials", StatusWarning); got.Source != "apps/web/mix.exs" {
+		t.Fatalf("credential source = %q", got.Source)
+	}
+	if got := requireCode(t, report, "client_config_incomplete", StatusFail); got.Source != "apps/core/mix.exs" {
+		t.Fatalf("mirror source = %q", got.Source)
+	}
+	child := runDoctor(t, Config{Dir: filepath.Join(root, "apps", "web"), Offline: true}, nil, &fakeProber{})
+	if len(child.Feeds) != 1 || child.Feeds[0].Sources[0] != "mix.exs" {
+		t.Fatalf("feeds from an app directory = %#v", child.Feeds)
+	}
+}
+
+func TestHexEnvironmentPrecedence(t *testing.T) {
+	const other = "https://mirror.example.test"
+	mix := map[string]string{"mix.exs": "defmodule D do def project, do: [app: :d] end"}
+	for name, test := range map[string]struct {
+		files map[string]string
+		env   map[string]string
+		want  string // code:status, or "" for no finding
+	}{
+		"trusted mirror":                         {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL}, ""},
+		"short trusted name":                     {mix, map[string]string{"HEX_TRUSTED_MIRROR": fixtureHexURL}, ""},
+		"a plain mirror beside a trusted one":    {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "HEX_MIRROR": other}, ""},
+		"plain mirror gets no Token":             {mix, map[string]string{"HEX_MIRROR": fixtureHexURL}, "client_config_incomplete:fail"},
+		"trusted mirror hides the Feed":          {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": other, "HEX_MIRROR": fixtureHexURL}, "registry_route_bypasses_packagemaze:fail"},
+		"environment overrides mix.exs":          {map[string]string{"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `"`)}, map[string]string{"HEX_TRUSTED_MIRROR_URL": other}, "registry_route_bypasses_packagemaze:fail"},
+		"mix.exs trusted beats plain variable":   {map[string]string{"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `"`)}, map[string]string{"HEX_MIRROR": other}, ""},
+		"trailing slash":                         {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL + "/"}, "client_config_wrong_registry:warning"},
+		"wrong path":                             {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL + "/api"}, "client_config_wrong_registry:fail"},
+		"API URL without /api":                   {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "HEX_API_URL": fixtureHexURL}, "client_config_wrong_registry:fail"},
+		"API URL of another Feed":                {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "HEX_API_URL": "https://pkg.packagemaze.com/acme/other/api"}, "multiple_feeds_configured:warning"},
+		"key exchanged at hex.pm":                {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "HEX_REPOS_KEY": "pm_env"}, "client_config_incomplete:warning"},
+		"key exchanged at the Feed":              {mix, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "HEX_REPOS_KEY": "pm_env", "HEX_API_URL": fixtureHexURL + "/api"}, ""},
+		"Rebar3 does not exchange the key":       {map[string]string{"rebar.config": "{deps, []}."}, map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "HEX_REPOS_KEY": "pm_env"}, ""},
+		"unsafe registry":                        {mix, map[string]string{"HEX_UNSAFE_REGISTRY": "1"}, "registry_verification_disabled:warning"},
+		"no origin check":                        {mix, map[string]string{"HEX_NO_VERIFY_REPO_ORIGIN": "true"}, "registry_verification_disabled:warning"},
+		"unsafe registry off":                    {mix, map[string]string{"HEX_UNSAFE_REGISTRY": "0"}, ""},
+		"unsafe registry value Hex ignores":      {mix, map[string]string{"HEX_UNSAFE_REGISTRY": "yes"}, ""},
+		"TRUE turns it on for Mix":               {mix, map[string]string{"HEX_UNSAFE_REGISTRY": "TRUE"}, "registry_verification_disabled:warning"},
+		"TRUE means nothing to Rebar3":           {map[string]string{"rebar.config": "{deps, []}."}, map[string]string{"HEX_UNSAFE_REGISTRY": "TRUE"}, ""},
+		"a key in the environment is no finding": {mix, map[string]string{"HEX_API_KEY": "literal"}, ""},
+		"not a Hex project":                      {map[string]string{"package.json": "{}"}, map[string]string{"HEX_UNSAFE_REGISTRY": "1", "HEX_MIRROR": fixtureHexURL}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := map[string]string{"MAZE_TOKEN": "pm_live_secret"}
+			for key, value := range test.env {
+				env[key] = value
+			}
+			var findings []string
+			for _, item := range offlineHexReport(t, test.files, env).Checks {
+				if item.Status != StatusPass {
+					findings = append(findings, item.Code+":"+string(item.Status))
+				}
+			}
+			if got := strings.Join(findings, " "); got != test.want {
+				t.Fatalf("findings = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestHexReposKeyStandsInForATokenOnlyForHexFeeds(t *testing.T) {
+	env := map[string]string{"HEX_REPOS_KEY": "pm_env"}
+	hex := offlineHexReport(t, map[string]string{"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `"`)}, env)
+	requireCode(t, hex, "client_credential_present", StatusPass)
+	npm := offlineHexReport(t, map[string]string{".npmrc": "registry=" + fixtureFeedBaseURL + "\n"}, env)
+	requireCode(t, npm, "token_env_missing", StatusFail)
+}
+
+func TestRebarConfigRepositories(t *testing.T) {
+	repo := `#{name => <<"packagemaze">>, repo_url => <<"` + fixtureHexURL + `">>, api_url => <<"` + fixtureHexURL + `/api">>}`
+	for name, test := range map[string]struct {
+		config string
+		want   string
+	}{
+		"only repository":       {`{hex, [{repos, replace, [` + repo + `]}]}.`, "client_config_ready:pass"},
+		"default repository":    {`{hex, [{repos, [` + repo + `]}]}.`, "registry_route_bypasses_packagemaze:warning client_config_ready:pass"},
+		"another repository":    {`{hex, [{repos, replace, [` + repo + `, #{name => <<"x">>, repo_url => <<"https://x.example.test">>}]}]}.`, "registry_route_bypasses_packagemaze:warning client_config_ready:pass"},
+		"hexpm URL is ignored":  {`{hex, [{repos, [#{name => <<"hexpm">>, repo_url => <<"` + fixtureHexURL + `">>}]}]}.`, "registry_route_bypasses_packagemaze:fail"},
+		"package CDN":           {`{rebar_packages_cdn, "` + fixtureHexURL + `"}.`, "client_config_ready:pass"},
+		"literal Token":         {`{hex, [{repos, replace, [#{name => <<"a">>, repo_url => <<"` + fixtureHexURL + `">>, repo_key => <<"pm_rebar_secret">>}]}]}.`, "client_config_contains_literal_token:fail client_config_ready:pass"},
+		"verification off":      {`{hex, [{repos, replace, [#{name => <<"a">>, repo_url => <<"` + fixtureHexURL + `">>, repo_verify => false}]}]}.`, "registry_verification_disabled:warning client_config_ready:pass"},
+		"comments and literals": {"%% {hex, [{repos, [bad]}]}.\n{erl_opts, [{d, 'X', 16#FF}, {c, $\\n}, -1.5]}.\n{hex, [{doc, ex_doc}]}.", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := offlineHexReport(t, map[string]string{"rebar.config": test.config}, map[string]string{"MAZE_TOKEN": "pm_live_secret"})
+			var got []string
+			for _, code := range codes(report) {
+				if code != "token_env_present:pass" {
+					got = append(got, code)
+				}
+			}
+			if strings.Join(got, " ") != test.want {
+				t.Fatalf("checks = %v, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestUnreadableRebarConfigIsNotDetermined(t *testing.T) {
+	report := offlineHexReport(t, map[string]string{
+		"rebar.config":        `{hex, [{repos, [begin os:getenv("X") end]}]}.`,
+		"rebar.config.script": "CONFIG.",
+		"rebar.lock":          "[].",
+	}, nil)
+	if len(report.Checks) != 0 {
+		t.Fatalf("checks = %v", codes(report))
+	}
+	requireNotChecked(t, report, "hex_dynamic_config", "could not be read as Erlang terms")
+	requireNotChecked(t, report, "hex_dynamic_config", "rebar.config.script is Erlang code")
+	requireNotChecked(t, report, "hex_package_origin", "rebar.lock names no repository")
+}
+
+func TestErlangTermsStayBounded(t *testing.T) {
+	for _, text := range []string{strings.Repeat("[", 100000), `{a, "open`, `<<"x"`, `{a} b.`, `#{a => }.`, `$`, `$\`} {
+		if _, err := parseErlangTerms(text); err == nil {
+			t.Fatalf("%.20q parsed", text)
+		}
+	}
+	for _, text := range []string{`"#{`, `~s(`, `'''`, `?`, `:"`, `hex: [`, `def hex do`} {
+		readMixProject(projectFile{path: "mix.exs", content: text})
+	}
+}
+
+func TestHexWorkflowKeysAndSwitches(t *testing.T) {
+	const literal = "literal-key-9081"
+	dir := writeFixture(t, map[string]string{".github/workflows/ci.yml": `on: push
+env:
+  HEX_TRUSTED_MIRROR_URL: ` + fixtureHexURL + `
+jobs:
+  good:
+    env:
+      HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+      HEX_REPOS_KEY: ${{ steps.token.outputs.token }}
+      HEX_API_URL: ` + fixtureHexURL + `/api
+    steps:
+      - uses: packagemaze/setup-maze@v0
+        with:
+          feed: acme/hex
+      - uses: erlef/setup-beam@v1
+      - run: npm ci && mix deps.get
+      - run: export HEX_API_KEY="$OTHER" && mix hex.publish --yes
+  bad:
+    steps:
+      - run: mix deps.get
+        env:
+          HEX_API_KEY: ` + literal + `
+          HEX_REPOS_KEY: ${{ secrets.KEY }}
+          HEX_NO_VERIFY_REPO_ORIGIN: 1
+      - run: |
+          mix hex.repo add packagemaze ` + fixtureHexURL + ` \
+            --auth-key pm_workflow_secret
+          HEX_REPOS_KEY=` + literal + ` rebar3 get-deps
+`})
+	report := runDoctor(t, Config{Dir: dir, Offline: true}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, &fakeProber{})
+	for _, item := range report.Checks {
+		if strings.Contains(item.Summary, "job good") && item.Status != StatusPass {
+			t.Fatalf("the correct job was flagged: %#v", item)
+		}
+	}
+	requireSummary(t, requireCode(t, report, "client_config_contains_credentials", StatusWarning), "HEX_API_KEY in job bad")
+	requireSummary(t, requireCode(t, report, "client_config_contains_literal_token", StatusFail), "mix hex.repo --auth-key in job bad")
+	requireSummary(t, requireCode(t, report, "registry_verification_disabled", StatusWarning), "HEX_NO_VERIFY_REPO_ORIGIN in job bad")
+	exchange := false
+	for _, item := range report.Checks {
+		exchange = exchange || item.Code == "client_config_incomplete" && strings.Contains(item.Summary, "to hex.pm")
+	}
+	if !exchange {
+		t.Fatalf("the key exchange at hex.pm was not reported: %v", codes(report))
+	}
+	forbidCode(t, report, "feed_protocol_conflict")
+	if len(report.Feeds) != 1 || report.Feeds[0].Protocol != ProtocolHex {
+		t.Fatalf("feeds = %#v", report.Feeds)
+	}
+	for _, format := range []Format{FormatMarkdown, FormatJSON} {
+		var out bytes.Buffer
+		if err := Write(report, format, &out, "pm_live_secret"); err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{literal, "pm_workflow_secret", "pm_live_secret"} {
+			if strings.Contains(out.String(), secret) {
+				t.Fatalf("%s output leaked %s", format, secret)
+			}
+		}
+	}
+}
+
+func TestSetupMazeKeepsTheProtocolAnNpmClientNames(t *testing.T) {
+	report := offlineHexReport(t, map[string]string{
+		".npmrc": "registry=" + fixtureFeedBaseURL + "\n",
+		".github/workflows/ci.yml": `jobs:
+  assets:
+    permissions: write-all
+    steps:
+      - uses: packagemaze/setup-maze@v0
+        with:
+          feed: acme/npm
+      - run: mix assets.deploy
+`,
+	}, map[string]string{"MAZE_TOKEN": "pm_live_secret"})
+	if report.Status != StatusPass || report.Feeds[0].Protocol != ProtocolNpm {
+		t.Fatalf("status = %q, feeds = %#v, checks = %v", report.Status, report.Feeds, codes(report))
+	}
+}

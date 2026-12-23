@@ -35,6 +35,7 @@ func readWorkflow(file projectFile, domain packageClientDomain) reading {
 		job := asMap(jobs[jobName])
 		steps := asList(job["steps"])
 		protocol := workflowJobProtocol(steps)
+		hexJob := workflowJobRunsHex(steps)
 		usesSetupMaze := false
 		for _, stepValue := range steps {
 			step := asMap(stepValue)
@@ -52,7 +53,7 @@ func readWorkflow(file projectFile, domain packageClientDomain) reading {
 			if purpose == "" {
 				purpose = "install"
 			}
-			declaration := Declaration{Source: safePath, Client: githubActionsClient, Protocol: protocol, Setting: "setup-maze feed (" + purpose + ")", URL: servertext.Line(redactURL(slug))}
+			declaration := Declaration{Source: safePath, Client: githubActionsClient, Protocol: protocol, Setting: "setup-maze feed (" + purpose + ")", URL: servertext.Line(redactURL(slug)), hexJob: hexJob}
 			if feed, ok := domain.feedFromSlug(slug); ok {
 				declaration.Feed = &feed
 				declaration.URL = feed.BaseURL
@@ -76,6 +77,16 @@ func grantsIDToken(permissions any) bool {
 		return strings.TrimSpace(text) == "write-all"
 	}
 	return asString(asMap(permissions)["id-token"]) == "write"
+}
+
+func workflowJobRunsHex(steps []any) bool {
+	for _, stepValue := range steps {
+		step := asMap(stepValue)
+		if strings.Contains(strings.ToLower(asString(step["uses"])), "setup-beam") || commandClients(asString(step["run"])).any() {
+			return true
+		}
+	}
+	return false
 }
 
 func workflowJobProtocol(steps []any) ArtifactProtocol {
