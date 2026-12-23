@@ -34,7 +34,7 @@ func readRebarConfig(file projectFile, domain packageClientDomain) rebarConfig {
 		switch tuple[0] {
 		case erlangAtom("rebar_packages_cdn"):
 			if raw := asString(tuple[1]); raw != "" {
-				if feed := config.hexRepository(domain, hexValue{source: file.path, client: "rebar3", setting: "rebar_packages_cdn", raw: raw}, true, true); feed != nil {
+				if feed := config.hexRepository(domain, hexValue{source: file.path, client: "rebar3", setting: "rebar_packages_cdn", raw: raw, repository: hexDefaultRepoName}, true, true); feed != nil {
 					cdnIsFeed = true
 					config.useFeed(*feed)
 				}
@@ -111,13 +111,17 @@ func (c *rebarConfig) readRepositories(source string, domain packageClientDomain
 					"registry_route_bypasses_packagemaze",
 					StatusFail,
 					fmt.Sprintf("%s sets %s to Feed %s, but Rebar3 ignores repo_url on a repository named %s, so its packages do not come from the Feed.", safeSource, url.setting, ignored.Slug(), servertext.Line(name)),
-					fmt.Sprintf("Give the repository a name of its own, such as packagemaze, with repo_url %s. See %s", ignored.HexRepositoryURL(), DocsRebar3Hex),
+					fmt.Sprintf("Give the repository a name of its own, with repo_url %s/repos/<name>, or set {rebar_packages_cdn, \"%s\"} to replace hexpm. See %s", ignored.HexRepositoryURL(), ignored.HexRepositoryURL(), DocsRebar3Hex),
 				).at(safeSource).forFeed(ignored))
 			}
 			continue
 		}
 		if url.raw == "" {
 			continue
+		}
+		// An organization (parent:name) adds its own path to the URL.
+		if !strings.Contains(name, ":") {
+			url.repository = name
 		}
 		if found := c.hexRepository(domain, url, true, true); found != nil {
 			if feed == nil {

@@ -540,13 +540,15 @@ and reads no saved profile unless `--profile` names one.
 For Mix (Hex 2.8.0 or later) and Rebar3 (3.28.1 or later, with `rebar3_hex`
 7.5.1 or later), `maze doctor` checks:
 
-- repository URLs: a Hex repository is the Feed URL without a trailing slash,
-  and its API is that URL followed by `/api`;
+- repository URLs, without a trailing slash: the Feed URL itself for a
+  repository the client calls `hexpm`, or `<feed>/repos/<name>` for one it calls
+  `<name>`. The APIs are `<feed>/api` and `<feed>/api/repos/<name>`. A name that
+  does not match its URL fails the client's origin check;
 - mirror settings: `HEX_TRUSTED_MIRROR_URL` wins over `HEX_MIRROR`, so setting
   both is fine, but a Feed set only as `HEX_MIRROR` fails because Mix sends that
   kind of mirror no Token;
-- a `HEX_REPOS_KEY` that Mix would exchange at hex.pm because `HEX_API_URL` is
-  not set;
+- a repository key that Mix would exchange at hex.pm because neither
+  `HEX_API_URL` nor `--no-oauth-exchange` is set;
 - `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN`, and their `mix.exs` and
   `rebar.config` forms, reported as `registry_verification_disabled`;
 - literal keys in `mix.exs`, `rebar.config`, and workflows. A reference such as

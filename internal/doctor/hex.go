@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/packagemaze/maze-cli/internal/ci"
+	"github.com/packagemaze/maze-cli/internal/endpoint"
 	"github.com/packagemaze/maze-cli/internal/servertext"
 )
 
@@ -72,6 +73,9 @@ type hexValue struct {
 	setting string
 	raw     string
 	dynamic bool
+	// repository is the name the client gives the repository at a URL; empty
+	// when it is not known.
+	repository string
 }
 
 type hexSettings map[hexKey]hexValue
@@ -109,7 +113,7 @@ func hexVariableSettings(source string, client string, lookup func(string) strin
 			if raw == "" {
 				continue
 			}
-			settings[variable.key] = hexValue{source: source, client: client, setting: describe(name), raw: raw, dynamic: hasShellOrWorkflowExpression(raw)}
+			settings[variable.key] = hexValue{source: source, client: client, setting: describe(name), raw: raw, dynamic: hasShellOrWorkflowExpression(raw), repository: hexDefaultRepoName}
 			break
 		}
 	}
@@ -173,13 +177,20 @@ func (r *reading) hexRepository(domain packageClientDomain, value hexValue, read
 		return nil
 	}
 	feed := *declaration.Feed
+	signed, ok := hexSignedName(rest)
+	expected := strings.TrimSuffix(feed.HexRepositoryURL()+rest, "/")
 	switch {
-	case rest == "/":
-		r.add(hexTrailingSlashCheck(declaration, feed.HexRepositoryURL()))
-	case rest != "":
-		r.add(wrongRegistryCheck(declaration, feed.HexRepositoryURL(), "the Hex repository is the Feed URL itself"))
+	case !ok:
+		r.add(wrongRegistryCheck(declaration, feed.HexRepositoryURL(), "a Hex repository is the Feed URL itself, or that URL followed by /repos/ and the repository name"))
+		return declaration.Feed
+	case value.repository != "" && value.repository != signed:
+		r.add(hexNameCheck(declaration, servertext.Line(value.repository), signed))
+	case strings.HasSuffix(rest, "/"):
 	case ready:
 		r.add(readyCheck(declaration, fmt.Sprintf("%s points %s at Feed %s.", declaration.Source, declaration.Client, feed.Slug())))
+	}
+	if strings.HasSuffix(rest, "/") {
+		r.add(hexTrailingSlashCheck(declaration, expected))
 	}
 	return declaration.Feed
 }
@@ -193,13 +204,42 @@ func (r *reading) hexAPI(domain packageClientDomain, value hexValue, committed b
 	if declaration.Feed == nil {
 		return
 	}
-	switch rest {
-	case "/api":
-	case "/api/":
-		r.add(hexTrailingSlashCheck(declaration, declaration.Feed.HexAPIURL()))
-	default:
-		r.add(wrongRegistryCheck(declaration, declaration.Feed.HexAPIURL(), "the Feed's Hex API is the Feed URL followed by /api"))
+	path, isAPI := strings.CutPrefix(rest, "/api")
+	if _, ok := hexSignedName(path); !isAPI || !ok {
+		r.add(wrongRegistryCheck(declaration, declaration.Feed.HexAPIURL(), "a Feed's Hex API is the Feed URL followed by /api, or by /api/repos/ and the repository name"))
+		return
 	}
+	if strings.HasSuffix(rest, "/") {
+		r.add(hexTrailingSlashCheck(declaration, strings.TrimSuffix(declaration.Feed.HexRepositoryURL()+rest, "/")))
+	}
+}
+
+// hexSignedName is the repository name a Feed signs its registry with at the
+// path after the Feed: hexpm at the root, or the name in /repos/<name>. One
+// trailing slash is accepted here and reported on its own.
+func hexSignedName(rest string) (string, bool) {
+	rest = strings.TrimSuffix(rest, "/")
+	if rest == "" {
+		return hexDefaultRepoName, true
+	}
+	name, ok := strings.CutPrefix(rest, "/repos/")
+	return name, ok && endpoint.ValidFeedSegment(name)
+}
+
+// hexNameCheck reports a URL whose registry is signed under another name than
+// the client uses, which fails the client's origin check on every package.
+func hexNameCheck(declaration Declaration, name string, signed string) Check {
+	feed := *declaration.Feed
+	fix := fmt.Sprintf("Set %s to %s/repos/%s.", declaration.Setting, feed.HexRepositoryURL(), name)
+	if name == hexDefaultRepoName {
+		fix = fmt.Sprintf("Set %s to %s.", declaration.Setting, feed.HexRepositoryURL())
+	}
+	return check(
+		"client_config_wrong_registry",
+		StatusFail,
+		fmt.Sprintf("%s %s is %s, which signs its registry as %s, but the client calls that repository %s, so its origin check refuses every package.", declaration.Source, declaration.Setting, declaration.URL, signed, name),
+		fix,
+	).at(declaration.Source).forFeed(feed)
 }
 
 // hexRouteChecks looks at settings that only make sense together. effective is
@@ -242,6 +282,13 @@ func hexRouteChecks(domain packageClientDomain, effective hexSettings, clients h
 	if !clients.mix || !hasKey || exchangeSettled {
 		return nil
 	}
+	return hexExchangeChecks(domain, effective, key.source, key.setting, target)
+}
+
+// hexExchangeChecks reports a repository key that Mix would send to a host
+// other than PackageMaze: for the hexpm repository it first exchanges the key
+// at the Hex API URL, which is hex.pm unless something sets it.
+func hexExchangeChecks(domain packageClientDomain, effective hexSettings, source string, setting string, target Feed) []Check {
 	api, hasAPI := effective[hexAPIURL]
 	if hasAPI && api.dynamic {
 		return nil
@@ -249,7 +296,7 @@ func hexRouteChecks(domain packageClientDomain, effective hexSettings, clients h
 	exchangeURL := hexDefaultAPIURL
 	where := "the Hex API URL is not set"
 	if hasAPI {
-		if _, _, onDomain := domain.feedFromURL(api.raw); onDomain {
+		if namesFeed(domain, api) {
 			return nil
 		}
 		exchangeURL = api.raw
@@ -258,9 +305,9 @@ func hexRouteChecks(domain packageClientDomain, effective hexSettings, clients h
 	return []Check{check(
 		"client_config_incomplete",
 		StatusWarning,
-		fmt.Sprintf("Mix exchanges %s for a short-lived token at the Hex API URL before it reads the mirror, and %s, so it sends the key for Feed %s to %s.", servertext.Line(key.setting), where, target.Slug(), urlHost(exchangeURL)),
+		fmt.Sprintf("Mix exchanges %s for a short-lived token at the Hex API URL before it reads the repository, and %s, so it sends the key for Feed %s to %s.", servertext.Line(setting), where, target.Slug(), urlHost(exchangeURL)),
 		fmt.Sprintf("Run mix hex.repo set hexpm --no-oauth-exchange so Mix sends the key only to the Feed, or set HEX_API_URL to %s. If the exchange is already off in user-level Hex configuration, no change is needed. See %s", target.HexAPIURL(), DocsHexRepositories),
-	).at(servertext.Line(key.source)).forFeed(target)}
+	).at(servertext.Line(source)).forFeed(target)}
 }
 
 func hexTrailingSlashCheck(declaration Declaration, expected string) Check {

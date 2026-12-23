@@ -309,7 +309,7 @@ func TestHexReposKeyStandsInForATokenOnlyForHexFeeds(t *testing.T) {
 }
 
 func TestRebarConfigRepositories(t *testing.T) {
-	repo := `#{name => <<"packagemaze">>, repo_url => <<"` + fixtureHexURL + `">>, api_url => <<"` + fixtureHexURL + `/api">>}`
+	repo := `#{name => <<"packagemaze">>, repo_url => <<"` + fixtureHexURL + `/repos/packagemaze">>, api_url => <<"` + fixtureHexURL + `/api/repos/packagemaze">>}`
 	for name, test := range map[string]struct {
 		config string
 		want   string
@@ -319,8 +319,8 @@ func TestRebarConfigRepositories(t *testing.T) {
 		"another repository":    {`{hex, [{repos, replace, [` + repo + `, #{name => <<"x">>, repo_url => <<"https://x.example.test">>}]}]}.`, "registry_route_bypasses_packagemaze:warning client_config_ready:pass"},
 		"hexpm URL is ignored":  {`{hex, [{repos, [#{name => <<"hexpm">>, repo_url => <<"` + fixtureHexURL + `">>}]}]}.`, "registry_route_bypasses_packagemaze:fail"},
 		"package CDN":           {`{rebar_packages_cdn, "` + fixtureHexURL + `"}.`, "client_config_ready:pass"},
-		"literal Token":         {`{hex, [{repos, replace, [#{name => <<"a">>, repo_url => <<"` + fixtureHexURL + `">>, repo_key => <<"pm_rebar_secret">>}]}]}.`, "client_config_contains_literal_token:fail client_config_ready:pass"},
-		"verification off":      {`{hex, [{repos, replace, [#{name => <<"a">>, repo_url => <<"` + fixtureHexURL + `">>, repo_verify => false}]}]}.`, "registry_verification_disabled:warning client_config_ready:pass"},
+		"literal Token":         {`{hex, [{repos, replace, [#{name => <<"a">>, repo_url => <<"` + fixtureHexURL + `/repos/a">>, repo_key => <<"pm_rebar_secret">>}]}]}.`, "client_config_contains_literal_token:fail client_config_ready:pass"},
+		"verification off":      {`{hex, [{repos, replace, [#{name => <<"a">>, repo_url => <<"` + fixtureHexURL + `/repos/a">>, repo_verify => false}]}]}.`, "registry_verification_disabled:warning client_config_ready:pass"},
 		"comments and literals": {"%% {hex, [{repos, [bad]}]}.\n{erl_opts, [{d, 'X', 16#FF}, {c, $\\n}, -1.5]}.\n{hex, [{doc, ex_doc}]}.", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -389,7 +389,7 @@ jobs:
           HEX_REPOS_KEY: ${{ secrets.KEY }}
           HEX_NO_VERIFY_REPO_ORIGIN: 1
       - run: |
-          mix hex.repo add packagemaze ` + fixtureHexURL + ` \
+          mix hex.repo add packagemaze ` + fixtureHexURL + `/repos/packagemaze \
             --auth-key pm_workflow_secret
           HEX_REPOS_KEY=` + literal + ` rebar3 get-deps
 `})
@@ -442,4 +442,39 @@ func TestSetupMazeKeepsTheProtocolAnNpmClientNames(t *testing.T) {
 	if report.Status != StatusPass || report.Feeds[0].Protocol != ProtocolNpm {
 		t.Fatalf("status = %q, feeds = %#v, checks = %v", report.Status, report.Feeds, codes(report))
 	}
+}
+
+func TestHexRepositoryNamesMatchWhatTheURLSigns(t *testing.T) {
+	const wrong, slash = "client_config_wrong_registry:fail", "client_config_wrong_registry:warning"
+	const add, exchange = "client_config_incomplete:warning", "client_config_incomplete:warning"
+	for name, test := range map[string]struct {
+		command string
+		want    string
+	}{
+		"root as hexpm":             {"mix hex.repo set hexpm --url URL --auth-key $T --no-oauth-exchange", ""},
+		"option order":              {"mix hex.repo set --no-oauth-exchange hexpm --auth-key=$T --url=URL", ""},
+		"root as hexpm, exchanging": {"mix hex.repo set hexpm --url URL --auth-key $T", exchange},
+		"named":                     {"mix hex.repo add acme URL/repos/acme --auth-key $T --fetch-public-key SHA256:x", ""},
+		"named without a key":       {"mix hex.repo add acme URL/repos/acme", add},
+		"root under another name":   {"mix hex.repo add acme URL --fetch-public-key SHA256:x", wrong},
+		"another name in the URL":   {"rebar3 hex repo add acme URL/repos/other --fetch-public-key SHA256:x", wrong},
+		"named as hexpm":            {"mix hex.repo set hexpm --url URL/repos/acme", wrong},
+		"trailing slash":            {"mix hex.repo add acme URL/repos/acme/ --public-key k.pem", slash},
+		"no such path":              {"mix hex.repo add acme URL/repos/a/b --public-key k.pem", wrong},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := offlineHexReport(t, map[string]string{".github/workflows/ci.yml": "jobs:\n  a:\n    steps:\n      - run: " + strings.ReplaceAll(test.command, "URL", fixtureHexURL) + "\n"}, map[string]string{"MAZE_TOKEN": "pm_live_secret"})
+			var findings []string
+			for _, item := range report.Checks {
+				if item.Status != StatusPass {
+					findings = append(findings, item.Code+":"+string(item.Status))
+				}
+			}
+			if got := strings.Join(findings, " "); got != test.want {
+				t.Fatalf("findings = %q, want %q", got, test.want)
+			}
+		})
+	}
+	api := offlineHexReport(t, map[string]string{"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `", api_url: "` + fixtureHexURL + `/api/repos/acme"`)}, nil)
+	forbidCode(t, api, "client_config_wrong_registry")
 }

@@ -125,7 +125,7 @@ func (m *mixProject) readHexList(source string, tokens []mixToken, start int) {
 		if literal && (value.text == "nil" || value.text == "false") && value.kind == mixIdentifier {
 			continue
 		}
-		setting := hexValue{source: source, client: "mix", setting: "hex." + token.text, dynamic: !literal}
+		setting := hexValue{source: source, client: "mix", setting: "hex." + token.text, dynamic: !literal, repository: hexDefaultRepoName}
 		if literal {
 			setting.raw = strings.TrimSpace(value.text)
 			if setting.raw == "" {

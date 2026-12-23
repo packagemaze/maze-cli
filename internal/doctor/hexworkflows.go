@@ -67,12 +67,12 @@ func (w *hexWorkflows) readWorkflow(file projectFile, domain packageClientDomain
 			clients := commandClients(run)
 			stepSettings := workflowHexSettings(file.path, step["env"], scope)
 			w.readScope(domain, stepSettings, clients)
-			w.readCommands(file.path, domain, run, scope, jobScript)
+			effective := stepSettings.over(jobSettings)
+			if clients.mix {
+				effective = effective.over(project)
+			}
+			w.readCommands(file.path, domain, run, scope, jobScript, effective, exchangeSettled)
 			if clients.any() {
-				effective := stepSettings.over(jobSettings)
-				if clients.mix {
-					effective = effective.over(project)
-				}
 				w.add(hexRouteChecks(domain, effective, clients, committedFeed, exchangeSettled)...)
 			}
 		}
@@ -88,7 +88,7 @@ func (w *hexWorkflows) readScope(domain packageClientDomain, settings hexSetting
 }
 
 // readCommands finds literal keys and repository URLs in a step's script.
-func (w *hexWorkflows) readCommands(source string, domain packageClientDomain, run string, scope string, jobScript string) {
+func (w *hexWorkflows) readCommands(source string, domain packageClientDomain, run string, scope string, jobScript string, effective hexSettings, exchangeSettled bool) {
 	for _, words := range shellCommands(run) {
 		for _, word := range words {
 			for _, name := range []string{"HEX_API_KEY", "HEX_REPOS_KEY"} {
@@ -99,11 +99,11 @@ func (w *hexWorkflows) readCommands(source string, domain packageClientDomain, r
 				}
 			}
 		}
-		w.readRepositoryCommand(source, domain, words, scope, jobScript)
+		w.readRepositoryCommand(source, domain, words, scope, jobScript, effective, exchangeSettled)
 	}
 }
 
-func (w *hexWorkflows) readRepositoryCommand(source string, domain packageClientDomain, words []string, scope string, jobScript string) {
+func (w *hexWorkflows) readRepositoryCommand(source string, domain packageClientDomain, words []string, scope string, jobScript string, effective hexSettings, exchangeSettled bool) {
 	for len(words) > 0 && strings.Contains(words[0], "=") {
 		words = words[1:]
 	}
@@ -127,7 +127,7 @@ func (w *hexWorkflows) readRepositoryCommand(source string, domain packageClient
 			arguments = append(arguments, words[index])
 			continue
 		}
-		if !joined && index+1 < len(words) && !strings.HasPrefix(words[index+1], "--") {
+		if !joined && !strings.HasSuffix(option, "oauth-exchange") && index+1 < len(words) && !strings.HasPrefix(words[index+1], "--") {
 			index++
 			value = words[index]
 		}
@@ -151,7 +151,14 @@ func (w *hexWorkflows) readRepositoryCommand(source string, domain packageClient
 	if url == "" || hasShellOrWorkflowExpression(url) {
 		return
 	}
-	feed := w.hexRepository(domain, hexValue{source: source, client: client, setting: setting + scope, raw: url}, true, true)
+	name := arguments[1]
+	if strings.Contains(name, ":") || hasShellOrWorkflowExpression(name) {
+		name = ""
+	}
+	feed := w.hexRepository(domain, hexValue{source: source, client: client, setting: setting + scope, raw: url, repository: name}, true, true)
+	if feed != nil && client == "mix" && arguments[1] == hexDefaultRepoName && options["--auth-key"] != "" && !exchangeSettled {
+		w.add(hexExchangeChecks(domain, effective, source, command+" --auth-key"+scope, *feed)...)
+	}
 	if feed == nil || arguments[0] != "add" || strings.Contains(jobScript, "--public-key") || strings.Contains(jobScript, "--fetch-public-key") {
 		return
 	}
