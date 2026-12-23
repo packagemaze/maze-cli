@@ -214,21 +214,46 @@ func (s *LoopbackServer) handleCreated(w http.ResponseWriter, r *http.Request) {
 		writeCallbackHTML(w, "Returned to maze. You can close this tab.")
 		return
 	}
+	// Prefer an already-buffered redirect target over shutdown or timeout so a
+	// fast handoff cannot race with LoopbackServer.Close().
+	select {
+	case target, ok := <-redirectCh:
+		if writeSafeRedirect(w, r, target, ok) {
+			return
+		}
+		writeCallbackHTML(w, "Returned to maze. You can close this tab.")
+		return
+	default:
+	}
 	timer := time.NewTimer(redirectWaitCap)
 	defer timer.Stop()
 	select {
 	case target, ok := <-redirectCh:
-		if ok && isSafeRedirectURL(target) {
-			w.Header().Set("Cache-Control", "no-store")
-			http.Redirect(w, r, target, http.StatusSeeOther)
+		if writeSafeRedirect(w, r, target, ok) {
 			return
 		}
 	case <-r.Context().Done():
 		return
 	case <-s.closed:
+		select {
+		case target, ok := <-redirectCh:
+			if writeSafeRedirect(w, r, target, ok) {
+				return
+			}
+		default:
+		}
 	case <-timer.C:
 	}
 	writeCallbackHTML(w, "Returned to maze. You can close this tab.")
+}
+
+func writeSafeRedirect(w http.ResponseWriter, r *http.Request, target string, ok bool) bool {
+	if !ok || !isSafeRedirectURL(target) {
+		return false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, target, http.StatusSeeOther)
+	return true
 }
 
 func (s *LoopbackServer) handleStopped(w http.ResponseWriter, r *http.Request) {
