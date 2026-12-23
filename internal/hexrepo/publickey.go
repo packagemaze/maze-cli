@@ -67,8 +67,8 @@ func getPublicKey(ctx context.Context, client *http.Client, endpoint string, tok
 	return body, nil
 }
 
-// statusError never says that a Feed does not exist: PackageMaze answers a
-// Token it does not accept the same way whether or not the Feed exists.
+// statusError never says that a Feed does not exist, because the status alone
+// does not prove it.
 func statusError(status int) error {
 	switch {
 	case status >= 300 && status < 400:
