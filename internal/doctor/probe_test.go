@@ -135,7 +135,7 @@ func pausedBody(detail string) string {
 
 func TestHTTPProberReportsAPausedTokenInPackageMazesWords(t *testing.T) {
 	const token = "pm_paused_secret"
-	rejectedMessage := "PackageMaze rejected MAZE_TOKEN for Feed acme/npm (HTTP %d from %s). PackageMaze does not say why: the Token may be revoked, expired, created for another Feed, or without Read access."
+	rejectedMessage := "PackageMaze refused MAZE_TOKEN for Feed acme/npm (HTTP %d from %s). Either the Token cannot read that Feed (it may be revoked, expired, created for another Feed, or without Read access) or no such Feed exists; the answer does not say which."
 	cases := []struct {
 		name    string
 		status  int
@@ -189,7 +189,7 @@ func TestHTTPProberReportsAPausedTokenInPackageMazesWords(t *testing.T) {
 					t.Fatalf("check = %#v", got)
 				}
 			case ProbeTokenRejected:
-				if got.Code != "read_token_rejected" || got.Summary != fmt.Sprintf(rejectedMessage, tc.status, target) || got.Remediation != rejectedFix(source, feed) {
+				if got.Code != "read_token_rejected" || got.Summary != fmt.Sprintf(rejectedMessage, tc.status, target) || got.Remediation != "Check the Organization and Feed names first. If they are right: "+rejectedFix(source, feed) {
 					t.Fatalf("check = %#v", got)
 				}
 			}

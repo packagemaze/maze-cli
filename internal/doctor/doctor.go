@@ -460,11 +460,7 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 		checks = append(checks, probeCheck(outcome.result, feed.Feed, outcome.protocol, outcome.source))
 		switch outcome.result.Outcome {
 		case ProbeTokenRejected:
-			if outcome.protocol == ProtocolHex {
-				notes = append(notes, NotChecked{Check: "token_rejection_reason", Reason: "A Hex Feed gives the same answer for a refused Token and for a Feed that does not exist, so maze doctor cannot tell which it was."})
-				continue
-			}
-			notes = append(notes, NotChecked{Check: "token_rejection_reason", Reason: "PackageMaze does not tell package clients why a Token was rejected, so maze doctor cannot distinguish an expired, revoked, wrong-Feed, or read-less Token."})
+			notes = append(notes, NotChecked{Check: "token_rejection_reason", Reason: "PackageMaze does not tell package clients why it refused a request, so maze doctor cannot distinguish an expired, revoked, wrong-Feed, or read-less Token, or a Feed that does not exist."})
 		case ProbeUnreachable, ProbeThrottled:
 			for _, remaining := range feeds[position+1:] {
 				notes = append(notes, NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed after the previous request %s.", remaining.Slug(), map[ProbeOutcome]string{ProbeUnreachable: "could not reach PackageMaze", ProbeThrottled: "was throttled"}[outcome.result.Outcome])})
