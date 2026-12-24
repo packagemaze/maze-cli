@@ -88,6 +88,7 @@ func TestFetchPublicKeyRefusesAnythingButOneRSAPublicKey(t *testing.T) {
 		"trailing text":    {good + "raw-body-marker", "more than one PEM block"},
 		"damaged":          {"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", "not an RSA public key"},
 		"damaged PKCS #1":  {"-----BEGIN RSA PUBLIC KEY-----\nAAAA\n-----END RSA PUBLIC KEY-----\n", "not an RSA public key"},
+		"another label":    {strings.ReplaceAll(good, "PUBLIC KEY", "CERTIFICATE"), "not an RSA public key"},
 		"an EC key":        {publicKeyPEM(t, &elliptic.PublicKey), "not an RSA public key"},
 		"a short RSA key":  {publicKeyPEM(t, rsaKey(t, 1024)), "1024-bit"},
 		"an endless reply": {good + strings.Repeat("\n", maxPublicKeyBytes), "larger than"},

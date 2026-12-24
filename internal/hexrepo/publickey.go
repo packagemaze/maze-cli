@@ -105,13 +105,14 @@ func canonicalPublicKey(body []byte) (string, error) {
 }
 
 func parseRSAPublicKey(block *pem.Block) (*rsa.PublicKey, error) {
-	if block.Type == "RSA PUBLIC KEY" {
-		if key, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
-			return key, nil
-		}
-		return nil, errors.New("the response is not an RSA public key")
+	var parsed any
+	var err error
+	switch block.Type {
+	case "PUBLIC KEY":
+		parsed, err = x509.ParsePKIXPublicKey(block.Bytes)
+	case "RSA PUBLIC KEY":
+		parsed, err = x509.ParsePKCS1PublicKey(block.Bytes)
 	}
-	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
 	key, isRSA := parsed.(*rsa.PublicKey)
 	if err != nil || !isRSA {
 		return nil, errors.New("the response is not an RSA public key")
