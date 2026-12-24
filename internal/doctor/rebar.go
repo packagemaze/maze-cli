@@ -71,7 +71,7 @@ func rebarMirrorKeyCheck(source string, setting string, feed Feed) Check {
 	return check(
 		"client_config_incomplete",
 		StatusWarning,
-		fmt.Sprintf("%s points %s at Feed %s, but rebar.config gives hexpm no public key of the Feed that Rebar3 would use, so Rebar3 checks it against Hex.pm's keys and rejects its registry.", source, setting, feed.Slug()),
+		fmt.Sprintf("%s points %s at Feed %s, but rebar.config gives hexpm no public key of the Feed that Rebar3 would use, so Rebar3 checks it against Hex.pm's keys and rejects its registry unless user-level configuration holds the Feed's key.", source, setting, feed.Slug()),
 		fmt.Sprintf("Add {hex, [{repos, replace, [#{name => <<\"hexpm\">>, repo_public_key => <<\"...\">>}]}]} with the Feed's public key to rebar.config. Without replace, Rebar3 keeps Hex.pm's keys. See %s", DocsRebar3Hex),
 	).at(source).forFeed(feed)
 }

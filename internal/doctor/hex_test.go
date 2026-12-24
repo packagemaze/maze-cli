@@ -518,7 +518,7 @@ func TestMixMirrorSaysTheKeyWasNotDetermined(t *testing.T) {
 
 func TestTrustedMirrorNeedsARebar3Key(t *testing.T) {
 	env := map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "MAZE_TOKEN": "pm_live_secret"}
-	requireSummary(t, requireCode(t, offlineHexReport(t, map[string]string{"rebar.config": "{deps, []}."}, env), "client_config_incomplete", StatusWarning), "Hex.pm's keys")
+	requireSummary(t, requireCode(t, offlineHexReport(t, map[string]string{"rebar.config": "{deps, []}."}, env), "client_config_incomplete", StatusWarning), "Hex.pm's keys", "unless user-level configuration holds the Feed's key")
 	unknown := offlineHexReport(t, map[string]string{"rebar.config": "{deps, []}.", "rebar.config.script": "CONFIG."}, env)
 	forbidCode(t, unknown, "client_config_incomplete")
 	forbidCode(t, unknown, "client_config_ready")
