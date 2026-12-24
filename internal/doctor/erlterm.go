@@ -167,23 +167,32 @@ func (p *erlangParser) mapping(depth int) (any, error) {
 	}
 }
 
-// binary reads <<"text">> and <<"text"/utf8>>; other binaries are not text a
-// setting could hold, so they fail.
+// binary reads a binary of text segments, such as <<"text">>, <<"text"/utf8>>,
+// or <<"line 1\n", "line 2\n">>; other binaries are not text a setting could
+// hold, so they fail.
 func (p *erlangParser) binary() (any, error) {
-	value := ""
-	p.space()
-	if p.index < len(p.text) && p.text[p.index] == '"' {
-		text, err := p.strings()
+	if p.take(">>") {
+		return "", nil
+	}
+	var value strings.Builder
+	for {
+		p.space()
+		if p.index >= len(p.text) || p.text[p.index] != '"' {
+			return nil, errErlangTerm
+		}
+		segment, err := p.strings()
 		if err != nil {
 			return nil, err
 		}
-		value = text
+		value.WriteString(segment)
+		p.take("/utf8")
+		if p.take(">>") {
+			return value.String(), nil
+		}
+		if !p.take(",") {
+			return nil, errErlangTerm
+		}
 	}
-	p.take("/utf8")
-	if !p.take(">>") {
-		return nil, errErlangTerm
-	}
-	return value, nil
 }
 
 // strings reads one string literal and any that follow it, which Erlang joins.

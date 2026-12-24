@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"bytes"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -8,11 +9,15 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 )
 
-const maxHexPublicKeyBytes = 64 * 1024
+const (
+	maxHexPublicKeyBytes = 64 * 1024
+	minHexPublicKeyBits  = 2048
+)
 
 var errNotHexPublicKey = errors.New("the body is not one RSA public key in PEM form")
 
@@ -27,27 +32,27 @@ func readHexPublicKey(body io.Reader) (*rsa.PublicKey, error) {
 		return nil, errors.New("the body is larger than a public key")
 	}
 	block, rest := pem.Decode(content)
-	if block == nil {
+	if block == nil || len(bytes.TrimSpace(rest)) != 0 {
 		return nil, errNotHexPublicKey
 	}
-	if second, _ := pem.Decode(rest); second != nil {
-		return nil, errNotHexPublicKey
-	}
+	var key *rsa.PublicKey
 	switch block.Type {
 	case "PUBLIC KEY":
-		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
-		if err != nil {
-			return nil, errNotHexPublicKey
-		}
-		if key, ok := parsed.(*rsa.PublicKey); ok {
-			return key, nil
+		if parsed, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+			key, _ = parsed.(*rsa.PublicKey)
 		}
 	case "RSA PUBLIC KEY":
-		if key, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
-			return key, nil
+		if parsed, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
+			key = parsed
 		}
 	}
-	return nil, errNotHexPublicKey
+	if key == nil {
+		return nil, errNotHexPublicKey
+	}
+	if key.N.BitLen() < minHexPublicKeyBits {
+		return nil, fmt.Errorf("the RSA public key is shorter than %d bits", minHexPublicKeyBits)
+	}
+	return key, nil
 }
 
 // hexFingerprint is the fingerprint Hex prints and --fetch-public-key expects:

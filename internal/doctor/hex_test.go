@@ -85,10 +85,18 @@ func TestHexFingerprintMatchesSSHKeygen(t *testing.T) {
 
 func TestReadHexPublicKeyRefusesAnythingElse(t *testing.T) {
 	for name, body := range map[string]string{
-		"empty":     "",
-		"html":      "<html>pm_body_secret</html>",
-		"ecdsa":     fixtureECPublicKey,
-		"two keys":  fixtureHexPublicKey + fixtureHexPublicKey,
+		"empty":         "",
+		"html":          "<html>pm_body_secret</html>",
+		"ecdsa":         fixtureECPublicKey,
+		"two keys":      fixtureHexPublicKey + fixtureHexPublicKey,
+		"trailing text": fixtureHexPublicKey + "note",
+		"1024 bits": `-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC338mVsXh6/Muhf28AMydtJDHH
+I8urg7WcAjjpD8uiVH2r1AozsDjD8yb6xGl8vksghTjkech7BD/iCBAIG3IAghQC
+kBj+pgGcOYE4JUfPMdrUbiiLMxxlIpCHbjAYp25AUmPxJ75gdtfoevJ37DeK74RX
+dF3sCAXsLmMQ9kNJ1QIDAQAB
+-----END PUBLIC KEY-----
+`,
 		"bad der":   "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
 		"oversized": fixtureHexPublicKey + strings.Repeat(" ", maxHexPublicKeyBytes),
 	} {
@@ -184,6 +192,7 @@ func TestExplicitFeedCountsAsHexOnlyWhenAccepted(t *testing.T) {
 	}{
 		"accepted": {ProbeResult{Outcome: ProbeAccepted, StatusCode: 200}, "read_token_ready"},
 		"refused":  {ProbeResult{Outcome: ProbeTokenRejected, StatusCode: 401}, "feed_not_found"},
+		"paused":   {ProbeResult{Outcome: ProbeTokenPaused, StatusCode: 403, Reason: "Sign in."}, "read_token_paused"},
 	} {
 		prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: missing, ProtocolHex: test.hex}}
 		report := runDoctor(t, Config{Dir: writeFixture(t, nil), Feed: "acme/hex"}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
@@ -358,8 +367,15 @@ func TestUnreadableRebarConfigIsNotDetermined(t *testing.T) {
 	requireNotChecked(t, report, "hex_package_origin", "rebar.lock names no repository")
 }
 
+func TestErlangBinarySegmentsJoin(t *testing.T) {
+	terms, err := parseErlangTerms("<<\"line 1\\n\",\n  \"line \" \"2\"/utf8>>. <<>>.")
+	if err != nil || len(terms) != 2 || terms[0] != "line 1\nline 2" || terms[1] != "" {
+		t.Fatalf("terms = %#v, %v", terms, err)
+	}
+}
+
 func TestErlangTermsStayBounded(t *testing.T) {
-	for _, text := range []string{strings.Repeat("[", 100000), `{a, "open`, `<<"x"`, `{a} b.`, `#{a => }.`, `$`, `$\`} {
+	for _, text := range []string{strings.Repeat("[", 100000), `{a, "open`, `<<"x"`, `<<"x",>>.`, `<<1, 2>>.`, `{a} b.`, `#{a => }.`, `$`, `$\`} {
 		if _, err := parseErlangTerms(text); err == nil {
 			t.Fatalf("%.20q parsed", text)
 		}

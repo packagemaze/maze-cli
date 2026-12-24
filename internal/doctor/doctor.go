@@ -478,7 +478,8 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 // probeFeed probes with the protocol the configuration implies; when no client
 // file told us which, it asks as an npm client first and as a PyPI client only
 // if no npm Feed answers at that address. A Hex Feed never says that it does not
-// exist, so the last question, as a Hex client, counts only when it is accepted.
+// exist, so the last question, as a Hex client, counts only when the answer is
+// that the Token is accepted or paused.
 func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string) (ProbeResult, ArtifactProtocol) {
 	if feed.Protocol != ProtocolUnknown {
 		return prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: feed.Protocol, Token: token}), feed.Protocol
@@ -489,7 +490,7 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 	}
 	result = prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolPyPI, Token: token})
 	if result.Outcome == ProbeFeedNotFound {
-		if hex := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolHex, Token: token}); hex.Outcome == ProbeAccepted {
+		if hex := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolHex, Token: token}); hex.Outcome == ProbeAccepted || hex.Outcome == ProbeTokenPaused {
 			return hex, ProtocolHex
 		}
 	}
