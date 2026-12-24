@@ -184,8 +184,8 @@ func pausedReason(body io.Reader, secrets ...string) string {
 }
 
 // probeCheck turns one probe into the check a person or agent acts on. A
-// rejected Token is reported as exactly that: PackageMaze deliberately does not
-// tell package clients whether a Token is revoked, expired, or for another Feed.
+// refusal is reported as exactly that: it does not say whether the Token is
+// revoked, expired, or for another Feed, or whether the Feed exists at all.
 // A paused Token is the one refusal PackageMaze explains, in its own words.
 func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source tokensource.Source) Check {
 	target := probeURL(feed, protocol)
@@ -203,19 +203,11 @@ func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source
 		}
 		return check("read_token_ready", StatusPass, summary, remediation).forFeed(feed)
 	case ProbeTokenRejected:
-		if protocol == ProtocolHex {
-			return check(
-				"read_token_rejected",
-				StatusFail,
-				fmt.Sprintf("PackageMaze refused the request for Hex Feed %s with %s (HTTP %d from %s). Either the Token cannot read that Feed or no such Feed exists; PackageMaze gives the same answer for both.", feed.Slug(), source.Label(), result.StatusCode, target),
-				"Check the Organization and Feed names first. If they are right: "+rejectedFix(source, feed),
-			).forFeed(feed)
-		}
 		return check(
 			"read_token_rejected",
 			StatusFail,
-			fmt.Sprintf("PackageMaze rejected %s for Feed %s (HTTP %d from %s). PackageMaze does not say why: the Token may be revoked, expired, created for another Feed, or without Read access.", source.Label(), feed.Slug(), result.StatusCode, target),
-			rejectedFix(source, feed),
+			fmt.Sprintf("PackageMaze refused %s for Feed %s (HTTP %d from %s). Either the Token cannot read that Feed (it may be revoked, expired, created for another Feed, or without Read access) or no such Feed exists; the answer does not say which.", source.Label(), feed.Slug(), result.StatusCode, target),
+			"Check the Organization and Feed names first. If they are right: "+rejectedFix(source, feed),
 		).forFeed(feed)
 	case ProbeTokenPaused:
 		return check(

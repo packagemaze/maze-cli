@@ -5,9 +5,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/packagemaze/maze-cli/internal/hexrepo"
 )
 
 const (
@@ -175,13 +178,22 @@ func TestHealthyMixProjectPassesAndReportsTheFingerprint(t *testing.T) {
 	requireSummary(t, requireCode(t, report, "read_token_ready", StatusPass), fixtureHexFingerprint, fixtureHexURL+"/public_key")
 }
 
-func TestRefusedHexProbeDoesNotSayWhich(t *testing.T) {
-	dir := writeFixture(t, map[string]string{"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `"`)})
-	prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolHex: {Outcome: ProbeTokenRejected, StatusCode: 404}}}
-	report := runDoctor(t, Config{Dir: dir}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
-	requireSummary(t, requireCode(t, report, "read_token_rejected", StatusFail), "Either the Token cannot read that Feed or no such Feed exists")
-	forbidCode(t, report, "feed_not_found")
-	requireNotChecked(t, report, "token_rejection_reason", "cannot tell which")
+func TestRefusedProbeDoesNotSayWhich(t *testing.T) {
+	for protocol, files := range map[ArtifactProtocol]map[string]string{
+		ProtocolNpm:  {".npmrc": "registry=" + fixtureFeedBaseURL + "\n"},
+		ProtocolPyPI: {"requirements.txt": "--index-url " + fixtureSimpleURL + "\n"},
+		ProtocolHex:  {"mix.exs": mixProjectWith(`trusted_mirror_url: "` + fixtureHexURL + `"`)},
+	} {
+		prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{protocol: {Outcome: ProbeTokenRejected, StatusCode: 401}}}
+		report := runDoctor(t, Config{Dir: writeFixture(t, files)}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
+		rejected := requireCode(t, report, "read_token_rejected", StatusFail)
+		requireSummary(t, rejected, "Either the Token cannot read that Feed", "or no such Feed exists")
+		if !strings.HasPrefix(rejected.Remediation, "Check the Organization and Feed names first.") {
+			t.Fatalf("%s remediation = %q", protocol, rejected.Remediation)
+		}
+		forbidCode(t, report, "feed_not_found")
+		requireNotChecked(t, report, "token_rejection_reason", "or a Feed that does not exist")
+	}
 }
 
 func TestExplicitFeedCountsAsHexOnlyWhenAccepted(t *testing.T) {
@@ -518,10 +530,31 @@ func TestMixMirrorSaysTheKeyWasNotDetermined(t *testing.T) {
 
 func TestTrustedMirrorNeedsARebar3Key(t *testing.T) {
 	env := map[string]string{"HEX_TRUSTED_MIRROR_URL": fixtureHexURL, "MAZE_TOKEN": "pm_live_secret"}
-	requireSummary(t, requireCode(t, offlineHexReport(t, map[string]string{"rebar.config": "{deps, []}."}, env), "client_config_incomplete", StatusWarning), "Hex.pm's keys")
+	requireSummary(t, requireCode(t, offlineHexReport(t, map[string]string{"rebar.config": "{deps, []}."}, env), "client_config_incomplete", StatusWarning), "Hex.pm's keys", "unless user-level configuration holds the Feed's key")
 	unknown := offlineHexReport(t, map[string]string{"rebar.config": "{deps, []}.", "rebar.config.script": "CONFIG."}, env)
 	forbidCode(t, unknown, "client_config_incomplete")
 	forbidCode(t, unknown, "client_config_ready")
+}
+
+func TestAuthExecVariablesLeaveTheKeyOpen(t *testing.T) {
+	feedURL, err := url.Parse(fixtureHexURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"MAZE_TOKEN": "pm_live_secret"}
+	for _, variable := range hexrepo.Variables(feedURL, "pm_live_secret") {
+		env[variable.Name] = variable.Value
+	}
+	rebar := offlineHexReport(t, map[string]string{"rebar.config": "{deps, []}."}, env)
+	if rebar.Failed() || len(rebar.Checks) != 2 {
+		t.Fatalf("checks = %v", codes(rebar))
+	}
+	requireSummary(t, requireCode(t, rebar, "client_config_incomplete", StatusWarning), "unless user-level configuration holds the Feed's key")
+	mix := offlineHexReport(t, map[string]string{"mix.exs": "defmodule D do def project, do: [app: :d] end"}, env)
+	if mix.Status != StatusPass {
+		t.Fatalf("checks = %v", codes(mix))
+	}
+	requireNotChecked(t, mix, "hex_public_key", "That configuration was not read")
 }
 
 func TestHexHeadlineNamesWhatItFound(t *testing.T) {

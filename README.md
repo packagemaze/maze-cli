@@ -588,8 +588,8 @@ with `__token__` Basic credentials for PyPI Feeds, `GET <Feed Base URL>public_ke
 with the Token as the whole `Authorization` value for Hex Feeds. The answer proves the Token
 is accepted for reads (`read_token_ready`), rejected
 (`read_token_rejected`), paused (`read_token_paused`), or that no Feed answers
-at that address (`feed_not_found`). PackageMaze deliberately does not tell
-package clients why a Token was rejected, and the report says so. The one
+at that address (`feed_not_found`). A refusal does not say whether the
+Token cannot read the Feed or no such Feed exists, so the report names both. The one
 exception is a paused Token: while an Organization requires single sign-on, a
 member's own Token is paused until that member signs in through the
 Organization's identity provider once, and the report gives PackageMaze's own
@@ -627,9 +627,7 @@ report never says where a locked package came from. Repositories saved with
 `mix hex.repo add` are user-level configuration and are not read.
 
 When the Token is accepted, the report gives the `SHA256:` fingerprint of the
-Feed's public key, in the form `--fetch-public-key` expects. A Hex Feed answers
-the same way for a refused Token and for a Feed that does not exist, so the
-report names both possibilities.
+Feed's public key, in the form `--fetch-public-key` expects.
 
 Security notes specific to `maze doctor`:
 
