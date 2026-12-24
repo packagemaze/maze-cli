@@ -1,0 +1,169 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/packagemaze/maze-cli/internal/auth"
+)
+
+const hexFeedResponse = `{"artifact_protocol":"hex","build_number":7,"build_url":"https://www.packagemaze.com/acme/builds/7","expires_at":"2026-11-10T10:00:00Z","feed":"acme/hex","feed_base_url":"` + feedOrigin + `/acme/hex","purpose":"install","scopes":["read"],"token":"` + execToken + `","token_type":"Bearer"}`
+
+func hexFeedKey(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+// serveHexKey answers as a Hex Feed that knows only its public key.
+func serveHexKey(key string) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/acme/hex/public_key" || request.Header.Get("Authorization") != "Bearer "+execToken {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(writer, key)
+	}
+}
+
+func TestAuthExecConfiguresAHexFeedAndCleansUp(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	key := hexFeedKey(t)
+	h.feed = serveHexKey(key)
+	h.exit = 4
+	h.inspect = func(env map[string]string) {
+		for _, path := range []string{
+			filepath.Join(env["HEX_HOME"], "hex.config"),
+			filepath.Join(env["REBAR_GLOBAL_CONFIG_DIR"], ".config", "rebar3", "hex.config"),
+		} {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("a client's configuration does not exist while the command runs: %v", err)
+			}
+			if !strings.Contains(string(content), strings.ReplaceAll(key, "\n", `\n`)) || strings.Contains(string(content), execToken) {
+				t.Errorf("%s = %s", path, content)
+			}
+			if runtime.GOOS != "windows" && (fileMode(t, path) != 0o600 || fileMode(t, filepath.Dir(path)) != 0o700) {
+				t.Errorf("%s: file %v, dir %v", path, fileMode(t, path), fileMode(t, filepath.Dir(path)))
+			}
+		}
+	}
+	stdout, stderr, err := h.execute("--feed", "acme/hex", "--purpose", "install", "--verbose", "--", "mix", "deps.get")
+	if exit, ok := err.(*ExitError); !ok || exit.Code != 4 {
+		t.Fatalf("err = %v, want the command's status 4\nstderr: %s", err, stderr)
+	}
+	env := h.child.env
+	if !strings.HasSuffix(env["HEX_TRUSTED_MIRROR_URL"], "/acme/hex") || env["HEX_API_URL"] != env["HEX_TRUSTED_MIRROR_URL"]+"/api" ||
+		env["HEX_REPOS_KEY"] != execToken || env["HEX_API_KEY"] != execToken {
+		t.Errorf("env = %v", env)
+	}
+	if stdout != "" || strings.Contains(stderr, execToken) || !strings.Contains(stderr, "HEX_REPOS_KEY") {
+		t.Errorf("stdout = %q, stderr = %q", stdout, stderr)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthExecRunsNothingWithoutTheHexFeedsPublicKey(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	h.feed = func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusNotFound) }
+	_, _, err := h.execute("--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get")
+	if err == nil || !strings.Contains(err.Error(), "fetch the public key of Feed acme/hex") || strings.Contains(err.Error(), execToken) || h.child != nil {
+		t.Fatalf("err = %v, ran = %v", err, h.child != nil)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthExecStopsOnASignalWhileItFetchesTheHexFeedsPublicKey(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	h.signals = make(chan os.Signal, 1)
+	h.feed = func(_ http.ResponseWriter, request *http.Request) {
+		h.signals <- syscall.SIGTERM
+		<-request.Context().Done()
+	}
+	_, _, err := h.execute("--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get")
+	if err == nil || !strings.Contains(err.Error(), "stopped by a signal") || h.child != nil {
+		t.Fatalf("err = %v, ran = %v", err, h.child != nil)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthDockerBundleCreatesHexBundleAndNeverPrintsToken(t *testing.T) {
+	key := hexFeedKey(t)
+	feed := serveHexKey(key)
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet {
+			feed(writer, request)
+			return
+		}
+		_, _ = io.WriteString(writer, strings.ReplaceAll(hexFeedResponse, feedOrigin, server.URL))
+	}))
+	defer server.Close()
+	run := func(dir string) (string, error) {
+		var stdout, stderr bytes.Buffer
+		root := NewRootCommand(auth.Dependencies{
+			HTTPClient: server.Client(),
+			Env:        mapLookup(map[string]string{"MAZE_OIDC_TOKEN": "platform-identity"}),
+		})
+		root.SetOut(&stdout)
+		root.SetErr(&stderr)
+		root.SetArgs([]string{"auth", "docker-bundle", "--api-url", server.URL + "/v1", "--allow-insecure-localhost", "--feed", "acme/hex", "--secret-id", "packagemaze_hex_app", "--output-dir", dir, "--verbose"})
+		err := root.Execute()
+		if strings.Contains(stdout.String()+stderr.String(), execToken) {
+			t.Errorf("the Token was printed: stdout = %s, stderr = %s", stdout.String(), stderr.String())
+		}
+		return stdout.String(), err
+	}
+
+	stdout, err := run(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bundle struct {
+		SecretID   string `json:"secret_id"`
+		SecretPath string `json:"secret_path"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &bundle); err != nil {
+		t.Fatal(err)
+	}
+	script, err := os.ReadFile(bundle.SecretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bundle.SecretID != "packagemaze_hex_app" || !strings.Contains(string(script), "HEX_REPOS_KEY='"+execToken+"'") ||
+		!strings.Contains(string(script), strings.ReplaceAll(key, "\n", `\n`)) {
+		t.Errorf("bundle = %+v, script:\n%s", bundle, script)
+	}
+	if runtime.GOOS != "windows" && fileMode(t, bundle.SecretPath) != 0o600 {
+		t.Errorf("bundle mode = %v", fileMode(t, bundle.SecretPath))
+	}
+
+	feed = func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusForbidden) }
+	dir := t.TempDir()
+	if _, err := run(dir); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Errorf("without the public key: err = %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("a failed bundle left %v, err = %v", entries, err)
+	}
+}

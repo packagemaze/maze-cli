@@ -301,6 +301,7 @@ maze auth exec --feed <organization>/<feed> --purpose install -- npm ci
 maze auth exec \
   --feed <organization>/<npm-feed> --feed <organization>/<pypi-feed> \
   --purpose install -- make install
+maze auth exec --feed <organization>/<hex-feed> --purpose install -- mix deps.get
 ```
 
 For npm Feeds it writes a private npm user config, in a new directory only
@@ -330,6 +331,52 @@ pip merges every index; uv searches the extra ones, in `--feed` order, before
 the default one. Inherited `PIP_EXTRA_INDEX_URL` and `UV_INDEX` are removed
 when there is one PyPI Feed, and uv's deprecated `UV_INDEX_URL` and
 `UV_EXTRA_INDEX_URL` always are, so the named Feeds are the only indexes.
+
+For a Hex Feed it configures Hex 2.8.0 or later (Mix) and Rebar3 3.28.1 or
+later, with `rebar3_hex` 7.5.1 or later for publishing. The Feed takes the
+place of the `hexpm` repository, so `mix.exs`, `rebar.config`, and lockfiles
+need no change:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose install -- mix deps.get
+maze auth exec --feed <organization>/<feed> --purpose install -- rebar3 compile
+```
+
+It first reads the Feed's public key from `<Feed URL>/public_key` with the
+Token, following no redirect, and stops if the answer is not an RSA public
+key. Both clients then check every registry file against that key in place of
+Hex.pm's keys. The variables it sets are:
+
+| Variable | Value |
+| --- | --- |
+| `HEX_TRUSTED_MIRROR_URL` | the Feed URL |
+| `HEX_REPOS_KEY` | the Token, for the repository |
+| `HEX_API_URL` | `<Feed URL>/api` |
+| `HEX_API_KEY` | the Token, for the API |
+| `HEX_HOME` | a private directory whose `hex.config` holds the public key |
+| `REBAR_GLOBAL_CONFIG_DIR`, `REBAR_CACHE_DIR` | the same for Rebar3, which does not read `HEX_HOME` |
+
+It removes inherited `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN`, and
+`REBAR_NO_VERIFY_REPO_ORIGIN`, which would turn those checks off, and
+`HEX_OTP`. Packages have to be signed for a repository named `hexpm`, which
+both clients check.
+
+Your own `~/.hex`, `~/.config/rebar3`, and `~/.cache/rebar3` are neither read
+nor changed while the command runs. That keeps Hex.pm packages and Feed
+packages of the same name apart, and it means that the command:
+
+- starts with an empty package cache and downloads every package it needs;
+- does not see your Hex.pm login, your organizations, or repositories you added
+  with `mix hex.repo add`;
+- does not see settings from your global `hex.config`, such as `cooldown` or
+  `policy`: put them in `mix.exs` or in their `HEX_*` variables;
+- does not see your global `rebar.config`: list `rebar3_hex` under
+  `project_plugins` in the project's `rebar.config` to publish.
+
+A command takes one Hex Feed, because Rebar3 applies these variables to every
+repository; it can be combined with npm and PyPI Feeds. Hex may print `Failed
+to check for new Hex version`: it asks the repository for its own updates
+without a Token. The install is not affected.
 
 The command sees the Token as `MAZE_TOKEN` too. The Token is never printed,
 never put in an argument, and never written to a file: the npm user config
@@ -370,6 +417,20 @@ source `/run/secrets/<secret_id>` inside a Dockerfile `RUN` step:
 RUN --mount=type=secret,id=packagemaze_npm \
     . /run/secrets/packagemaze_npm && npm ci
 ```
+
+For a Hex Feed the secret ID is `packagemaze_hex`, or starts with it:
+
+```dockerfile
+RUN --mount=type=secret,id=packagemaze_hex \
+    . /run/secrets/packagemaze_hex && mix deps.get
+```
+
+The Hex bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
+sets for a Hex Feed. It carries the Feed's public key, read when the bundle is
+made. Each `RUN` step that sources it starts with an empty package cache, so
+fetch and compile dependencies in one step when `rebar3` has to download
+plugins. Source the bundle in the step's own shell and do not replace that
+shell with `exec`, which would skip the cleanup.
 
 The bundle configures temporary package-client settings scoped to the Feed URL
 and removes the temporary directory automatically when the `RUN` shell exits.
