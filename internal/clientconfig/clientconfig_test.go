@@ -138,6 +138,23 @@ func TestWorkspaceWritesOwnerOnlyFilesAndRemovesThem(t *testing.T) {
 		assertMode(t, workspace.Dir(), 0o700)
 		assertMode(t, path, 0o600)
 	}
+	nested, err := workspace.Write("client/.config/settings", []byte("x"))
+	if err != nil {
+		t.Fatalf("Write in a subdirectory: %v", err)
+	}
+	if nested != filepath.Join(workspace.Dir(), "client", ".config", "settings") {
+		t.Fatalf("nested path = %s", nested)
+	}
+	if runtime.GOOS != "windows" {
+		assertMode(t, filepath.Join(workspace.Dir(), "client"), 0o700)
+		assertMode(t, filepath.Dir(nested), 0o700)
+		assertMode(t, nested, 0o600)
+	}
+	for _, outside := range []string{"../escaped", "/escaped", "client/../../escaped"} {
+		if path, err := workspace.Write(outside, []byte("x")); err == nil {
+			t.Fatalf("Write(%q) wrote %s", outside, path)
+		}
+	}
 	if err := workspace.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

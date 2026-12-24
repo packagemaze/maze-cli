@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -12,17 +15,32 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/auth"
 	"github.com/packagemaze/maze-cli/internal/clientconfig"
+	"github.com/packagemaze/maze-cli/internal/clientconfig/hex"
 	"github.com/packagemaze/maze-cli/internal/clientconfig/npm"
 	"github.com/packagemaze/maze-cli/internal/clientconfig/pypi"
+	"github.com/packagemaze/maze-cli/internal/hexrepo"
 	"github.com/packagemaze/maze-cli/internal/output"
 	"github.com/packagemaze/maze-cli/internal/subprocess"
 )
 
 // packageClientContributors is the composition root's choice of package-client
-// configuration for each Artifact Protocol PackageMaze serves.
-var packageClientContributors = clientconfig.Registry{
-	"npm":  npm.Contribute,
-	"pypi": pypi.Contribute,
+// configuration for each supported Artifact Protocol.
+func packageClientContributors(hexPublicKey hexrepo.PublicKeySource) clientconfig.Registry {
+	return clientconfig.Registry{
+		"hex":  hex.Contributor(hexPublicKey),
+		"npm":  npm.Contribute,
+		"pypi": pypi.Contribute,
+	}
+}
+
+// feedPublicKey reads a Feed's public key with the HTTP client and time limit
+// the Token exchange used.
+func feedPublicKey(ctx context.Context, deps auth.Dependencies, resolved auth.ResolvedConfig) hexrepo.PublicKeySource {
+	client := deps.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: resolved.Timeout}
+	}
+	return hexrepo.FetchPublicKey(ctx, client)
 }
 
 // ExitError carries the exit status of the command maze auth exec ran. The
@@ -62,10 +80,12 @@ func newAuthExecCommand(deps auth.Dependencies, execDeps execDependencies) *cobr
 		Short: "Run a command with package clients signed in to PackageMaze Feeds",
 		Long: "Exchange the job's identity token for a PackageMaze Token exactly as exchange-oidc does, then run the command with temporary package-client configuration for each Feed the Token was granted for, and remove it when the command ends.\n\n" +
 			"npm Feeds: a private npm user config (NPM_CONFIG_USERCONFIG, read by npm and pnpm) with the first Feed as the registry and a Feed-URL-scoped credential for each, plus Corepack's registry and token variables for the first Feed (Yarn Berry reads MAZE_TOKEN from the project's .yarnrc.yml). " +
-			"PyPI Feeds: PIP_INDEX_URL and UV_DEFAULT_INDEX for the first Feed, PIP_EXTRA_INDEX_URL and UV_INDEX for the others. The Token is in MAZE_TOKEN.\n\n" +
+			"PyPI Feeds: PIP_INDEX_URL and UV_DEFAULT_INDEX for the first Feed, PIP_EXTRA_INDEX_URL and UV_INDEX for the others. " +
+			"One Hex Feed: private Hex and Rebar3 configuration (HEX_HOME, REBAR_GLOBAL_CONFIG_DIR, REBAR_CACHE_DIR) with the Feed's public key, and the Feed in place of hexpm. The Token is in MAZE_TOKEN.\n\n" +
 			"The Token is never printed, passed as an argument, or written to a file. maze exits with the command's exit status.",
 		Example: "  maze auth exec --feed your-org/npm --purpose install -- npm ci\n" +
 			"  maze auth exec --feed your-org/npm --feed your-org/pypi --purpose install -- make install\n" +
+			"  maze auth exec --feed your-org/hex --purpose install -- mix deps.get\n" +
 			"  your-platform-token-command | maze auth exec --identity-token-stdin --feed your-org/pypi --purpose install -- uv sync",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := refuseOutputFlags(cmd); err != nil {
@@ -125,7 +145,12 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 		return fmt.Errorf("create private package-client configuration: %w", err)
 	}
 	defer removeWorkspace(workspace, cmd.ErrOrStderr())
-	contribution, err := clientconfig.Configure(feeds, result.Token, packageClientContributors, workspace)
+	hexPublicKey := func(reference string, feedURL *url.URL, token string) (string, error) {
+		fetching, fetched := untilSignal(cmd.Context(), signals)
+		key, err := feedPublicKey(fetching, deps, resolved)(reference, feedURL, token)
+		return key, errors.Join(fetched(), err)
+	}
+	contribution, err := clientconfig.Configure(feeds, result.Token, packageClientContributors(hexPublicKey), workspace)
 	if err != nil {
 		return err
 	}
@@ -149,6 +174,30 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 		return &ExitError{Code: code}
 	}
 	return nil
+}
+
+// untilSignal returns a context that a signal cancels, for work done before
+// there is a command to pass the signal to. done stops watching and reports
+// the signal, if one came.
+func untilSignal(parent context.Context, signals <-chan os.Signal) (ctx context.Context, done func() error) {
+	ctx, cancel := context.WithCancel(parent)
+	watching, finished := make(chan struct{}), make(chan struct{})
+	var stopped error
+	go func() {
+		defer close(finished)
+		select {
+		case received := <-signals:
+			stopped = fmt.Errorf("stopped by a signal (%s) before the command ran", received)
+			cancel()
+		case <-watching:
+		}
+	}()
+	return ctx, func() error {
+		close(watching)
+		<-finished
+		cancel()
+		return stopped
+	}
 }
 
 func consumedIdentityTokenEnvNames(resolved auth.ResolvedConfig) []string {
