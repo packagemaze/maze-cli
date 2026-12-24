@@ -155,6 +155,9 @@ func statusSentence(report Report) string {
 	}
 	failed := countStatus(report.Checks, StatusFail)
 	warnings := countStatus(report.Checks, StatusWarning)
+	if report.hex && len(feeds) == 0 {
+		return fmt.Sprintf("no PackageMaze Feed is in effect; %s, %s.", plural(failed, "check failed", "checks failed"), plural(warnings, "warning", "warnings"))
+	}
 	if failed == 0 && warnings == 0 {
 		return fmt.Sprintf("PackageMaze is configured (%s); all %d checks passed.", strings.Join(feeds, ", "), len(report.Checks))
 	}
@@ -174,6 +177,8 @@ func protocolLabel(protocol ArtifactProtocol) string {
 		return "npm"
 	case ProtocolPyPI:
 		return "PyPI"
+	case ProtocolHex:
+		return "Hex"
 	default:
 		return "protocol not determined"
 	}

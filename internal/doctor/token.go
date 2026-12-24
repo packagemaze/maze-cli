@@ -88,7 +88,13 @@ func tokenValues(results []tokensource.Result) []string {
 	return values
 }
 
-func readTokenStatus(env ci.LookupEnv, tokenEnv string, results []tokensource.Result) TokenStatus {
+// allHex says every configured Feed is a Hex Feed, so only a Hex client's
+// credential variable can stand in for a Token.
+func allHex(feeds []FeedReport) bool {
+	return len(feeds) > 0 && !slices.ContainsFunc(feeds, func(feed FeedReport) bool { return feed.Protocol != ProtocolHex })
+}
+
+func readTokenStatus(env ci.LookupEnv, tokenEnv string, results []tokensource.Result, feeds []FeedReport) TokenStatus {
 	source, err := tokensource.FromEnv(env, tokenEnv)
 	var empty *tokensource.EmptyEnvError
 	status := TokenStatus{Env: tokenEnv, Present: source.Token != "", EnvEmpty: errors.As(err, &empty)}
@@ -103,7 +109,11 @@ func readTokenStatus(env ci.LookupEnv, tokenEnv string, results []tokensource.Re
 		}
 		status.Organizations = append(status.Organizations, entry)
 	}
-	for _, name := range clientCredentialVariables {
+	credentialVariables := clientCredentialVariables
+	if allHex(feeds) {
+		credentialVariables = []string{"HEX_REPOS_KEY"}
+	}
+	for _, name := range credentialVariables {
 		if envValue(env, name) != "" {
 			status.ClientCredentials = append(status.ClientCredentials, name)
 		}
@@ -243,6 +253,8 @@ func tokenWiringHint(protocol ArtifactProtocol) string {
 		return "npm: npm config set \"//<host>/<organization>/<feed>/:_authToken\" \"${MAZE_TOKEN}\" in user-level config; pnpm: pass it as env-config or a CI temp npm config"
 	case ProtocolPyPI:
 		return "pip: PIP_INDEX_URL=https://__token__:${MAZE_TOKEN}@<host>/<organization>/<feed>/simple/; uv: UV_INDEX_PACKAGEMAZE_USERNAME=__token__ and UV_INDEX_PACKAGEMAZE_PASSWORD=${MAZE_TOKEN}; Poetry: poetry config http-basic.packagemaze __token__ \"${MAZE_TOKEN}\""
+	case ProtocolHex:
+		return "Mix: mix hex.repo add <name> https://<host>/<organization>/<feed>/repos/<name> --fetch-public-key <fingerprint> --auth-key \"${MAZE_TOKEN}\"; Rebar3: HEX_REPOS_KEY=${MAZE_TOKEN}, with the Feed as the only repository"
 	default:
 		return "see the Feed's Setup Instructions for the client's credential variable"
 	}
