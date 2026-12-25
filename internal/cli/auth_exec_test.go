@@ -54,6 +54,8 @@ type execHarness struct {
 	signals chan os.Signal
 	// inspect sees the command's environment while the command runs.
 	inspect func(env map[string]string)
+	// inherited adds to the environment maze itself runs in.
+	inherited []string
 }
 
 // feedOrigin in a response stands for the test server's own origin.
@@ -69,7 +71,7 @@ func (h *execHarness) dependencies() execDependencies {
 	return execDependencies{
 		Filesystem: filesystem,
 		Environ: func() []string {
-			return []string{"PATH=/bin", "npm_config_registry=https://registry.npmjs.org/", "PIP_EXTRA_INDEX_URL=https://pypi.org/simple/"}
+			return append([]string{"PATH=/bin", "npm_config_registry=https://registry.npmjs.org/", "PIP_EXTRA_INDEX_URL=https://pypi.org/simple/"}, h.inherited...)
 		},
 		Signals: func() (<-chan os.Signal, func()) {
 			signals := h.signals

@@ -197,3 +197,27 @@ func TestAuthDockerBundleCreatesHexBundleAndNeverPrintsToken(t *testing.T) {
 		t.Errorf("a failed bundle left %v, err = %v", entries, err)
 	}
 }
+
+// An older Rebar3, such as the 3.27.0 in the official erlang images, reads only
+// HEX_CDN and its own file. Without these two it would use Hex.pm in place of
+// the Feed, and with a publish Token there is no Feed key to stop it.
+func TestAuthExecKeepsAnOlderRebar3OnTheFeedForEveryPurpose(t *testing.T) {
+	key := hexFeedKey(t)
+	for _, purpose := range []string{"install", "docker-build", "test", "publish"} {
+		h := newExecHarness(t, hexFeedResponse)
+		h.feed = serveHexKey(key)
+		h.inherited = []string{"HEX_CDN=https://cdn.example", "HEX_MIRROR=https://mirror.example"}
+		h.inspect = func(env map[string]string) {
+			if feed := env["HEX_TRUSTED_MIRROR_URL"]; !strings.HasSuffix(feed, "/acme/hex") || env["HEX_CDN"] != feed {
+				t.Errorf("%s: HEX_CDN = %q, HEX_TRUSTED_MIRROR_URL = %q", purpose, env["HEX_CDN"], feed)
+			}
+			content, err := os.ReadFile(filepath.Join(env["REBAR_GLOBAL_CONFIG_DIR"], ".config", "rebar3", "hex.config"))
+			if err != nil || !strings.Contains(string(content), `api_url => <<"`+env["HEX_API_URL"]+`">>`) {
+				t.Errorf("%s: Rebar3 file = %s, err = %v", purpose, content, err)
+			}
+		}
+		if _, stderr, err := h.execute("--feed", "acme/hex", "--purpose", purpose, "--", "rebar3", "compile"); err != nil {
+			t.Fatalf("%s: err = %v\nstderr: %s", purpose, err, stderr)
+		}
+	}
+}
