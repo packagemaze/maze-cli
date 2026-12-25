@@ -30,7 +30,7 @@ func Renderer(publicKey hexrepo.PublicKeySource) dockerbundle.Renderer {
 		b.WriteString("(\n  umask 077\n")
 		fmt.Fprintf(&b, `  mkdir -p "$%s/hex" "$%s/rebar3/.config/rebar3"`+"\n", configDirVar, configDirVar)
 		fmt.Fprintf(&b, "  printf '%%s' %s > %s\n", dockerbundle.ShellQuote(hexrepo.HexConfig(req.Feed.BaseURL, key)), hexConfig)
-		fmt.Fprintf(&b, "  printf '%%s' %s > %s\n", dockerbundle.ShellQuote(hexrepo.RebarConfig(key)), rebarConfig)
+		fmt.Fprintf(&b, "  printf '%%s' %s > %s\n", dockerbundle.ShellQuote(hexrepo.RebarConfig(req.Feed.BaseURL, key)), rebarConfig)
 		b.WriteString(")\n")
 		fmt.Fprintf(&b, `export %s="$%s/hex"`+"\n", hexrepo.HexHomeEnv, configDirVar)
 		fmt.Fprintf(&b, `export %s="$%s/rebar3"`+"\n", hexrepo.RebarConfigEnv, configDirVar)

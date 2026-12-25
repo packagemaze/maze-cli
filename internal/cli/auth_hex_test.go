@@ -84,11 +84,41 @@ func TestAuthExecConfiguresAHexFeedAndCleansUp(t *testing.T) {
 }
 
 func TestAuthExecRunsNothingWithoutTheHexFeedsPublicKey(t *testing.T) {
+	for _, purpose := range []string{"install", "docker-build", "test"} {
+		h := newExecHarness(t, hexFeedResponse)
+		h.feed = func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusUnauthorized) }
+		_, _, err := h.execute("--feed", "acme/hex", "--purpose", purpose, "--", "mix", "deps.get")
+		if err == nil || !strings.Contains(err.Error(), "fetch the public key of Feed acme/hex") || strings.Contains(err.Error(), execToken) || h.child != nil {
+			t.Fatalf("%s: err = %v, ran = %v", purpose, err, h.child != nil)
+		}
+		h.assertWorkspaceRemoved()
+	}
+}
+
+// A publish Token may not read the Feed, its public key included.
+func TestAuthExecPublishesToAHexFeedWithoutItsPublicKey(t *testing.T) {
 	h := newExecHarness(t, hexFeedResponse)
-	h.feed = func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusNotFound) }
-	_, _, err := h.execute("--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get")
-	if err == nil || !strings.Contains(err.Error(), "fetch the public key of Feed acme/hex") || strings.Contains(err.Error(), execToken) || h.child != nil {
-		t.Fatalf("err = %v, ran = %v", err, h.child != nil)
+	h.feed = func(writer http.ResponseWriter, request *http.Request) {
+		t.Errorf("a publish Token was used to read %s", request.URL.Path)
+		writer.WriteHeader(http.StatusUnauthorized)
+	}
+	h.inspect = func(env map[string]string) {
+		for path, want := range map[string]string{
+			filepath.Join(env["HEX_HOME"], "hex.config"):                                     "oauth_exchange => false",
+			filepath.Join(env["REBAR_GLOBAL_CONFIG_DIR"], ".config", "rebar3", "hex.config"): "repo_verify => true",
+		} {
+			content, err := os.ReadFile(path)
+			if err != nil || !strings.Contains(string(content), want) || strings.Contains(string(content), "public_key") {
+				t.Errorf("%s = %s, err = %v", path, content, err)
+			}
+		}
+	}
+	_, stderr, err := h.execute("--feed", "acme/hex", "--purpose", "publish", "--", "mix", "hex.publish", "--yes")
+	if err != nil {
+		t.Fatalf("err = %v\nstderr: %s", err, stderr)
+	}
+	if env := h.child.env; env["HEX_API_KEY"] != execToken || env["HEX_UNSAFE_REGISTRY"] != "0" || env["HEX_NO_VERIFY_REPO_ORIGIN"] != "0" {
+		t.Errorf("env = %v", env)
 	}
 	h.assertWorkspaceRemoved()
 }
@@ -165,5 +195,29 @@ func TestAuthDockerBundleCreatesHexBundleAndNeverPrintsToken(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 		t.Errorf("a failed bundle left %v, err = %v", entries, err)
+	}
+}
+
+// An older Rebar3, such as the 3.27.0 in the official erlang images, reads only
+// HEX_CDN and its own file. Without these two it would use Hex.pm in place of
+// the Feed, and with a publish Token there is no Feed key to stop it.
+func TestAuthExecKeepsAnOlderRebar3OnTheFeedForEveryPurpose(t *testing.T) {
+	key := hexFeedKey(t)
+	for _, purpose := range []string{"install", "docker-build", "test", "publish"} {
+		h := newExecHarness(t, hexFeedResponse)
+		h.feed = serveHexKey(key)
+		h.inherited = []string{"HEX_CDN=https://cdn.example", "HEX_MIRROR=https://mirror.example"}
+		h.inspect = func(env map[string]string) {
+			if feed := env["HEX_TRUSTED_MIRROR_URL"]; !strings.HasSuffix(feed, "/acme/hex") || env["HEX_CDN"] != feed {
+				t.Errorf("%s: HEX_CDN = %q, HEX_TRUSTED_MIRROR_URL = %q", purpose, env["HEX_CDN"], feed)
+			}
+			content, err := os.ReadFile(filepath.Join(env["REBAR_GLOBAL_CONFIG_DIR"], ".config", "rebar3", "hex.config"))
+			if err != nil || !strings.Contains(string(content), `api_url => <<"`+env["HEX_API_URL"]+`">>`) {
+				t.Errorf("%s: Rebar3 file = %s, err = %v", purpose, content, err)
+			}
+		}
+		if _, stderr, err := h.execute("--feed", "acme/hex", "--purpose", purpose, "--", "rebar3", "compile"); err != nil {
+			t.Fatalf("%s: err = %v\nstderr: %s", purpose, err, stderr)
+		}
 	}
 }

@@ -30,7 +30,7 @@ func Contributor(publicKey hexrepo.PublicKeySource) clientconfig.Contributor {
 		if err != nil {
 			return clientconfig.Contribution{}, err
 		}
-		rebarConfig, err := request.Files.Write("rebar3/"+hexrepo.RebarConfigFile, []byte(hexrepo.RebarConfig(key)))
+		rebarConfig, err := request.Files.Write("rebar3/"+hexrepo.RebarConfigFile, []byte(hexrepo.RebarConfig(feed.BaseURL, key)))
 		if err != nil {
 			return clientconfig.Contribution{}, err
 		}

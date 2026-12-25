@@ -36,7 +36,7 @@ func TestConfigurationReplacesTheRootKeysAndHoldsNoToken(t *testing.T) {
 	if got, want := HexConfig(feed, "KEY\n"), `{'$repos',#{<<"hexpm">> => #{url => <<"https://pkg.packagemaze.com/acme/hex">>,public_key => <<"KEY\n">>,oauth_exchange => false}}}.`+"\n"; got != want {
 		t.Errorf("HexConfig = %s\nwant        %s", got, want)
 	}
-	if got, want := RebarConfig("KEY\n"), `#{<<"hexpm">> => #{repo_public_key => <<"KEY\n">>,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
+	if got, want := RebarConfig(feed, "KEY\n"), `#{<<"hexpm">> => #{api_url => <<"https://pkg.packagemaze.com/acme/hex/api">>,repo_public_key => <<"KEY\n">>,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
 		t.Errorf("RebarConfig = %s\nwant          %s", got, want)
 	}
 }
@@ -47,6 +47,7 @@ func TestVariablesPointTheRepositoryAndTheAPIAtTheFeed(t *testing.T) {
 		got[v.Name] = v.Value
 	}
 	want := map[string]string{
+		"HEX_CDN":                "https://pkg.packagemaze.com/acme/hex",
 		"HEX_TRUSTED_MIRROR_URL": "https://pkg.packagemaze.com/acme/hex",
 		"HEX_REPOS_KEY":          "secret",
 		"HEX_API_URL":            "https://pkg.packagemaze.com/acme/hex/api",
@@ -70,5 +71,16 @@ func TestVariablesPointTheRepositoryAndTheAPIAtTheFeed(t *testing.T) {
 	}
 	if !slices.Contains(Cleared(), "REBAR_NO_VERIFY_REPO_ORIGIN") {
 		t.Error("REBAR_NO_VERIFY_REPO_ORIGIN, which turns a registry check off, is not cleared")
+	}
+}
+
+// Without the Feed's key the clients must keep Hex.pm's root keys, never none.
+func TestConfigurationWithoutAPublicKeyKeepsTheRootKeysAndTheChecks(t *testing.T) {
+	feed := mustURL(t, "https://pkg.packagemaze.com/acme/hex/")
+	if got, want := HexConfig(feed, ""), `{'$repos',#{<<"hexpm">> => #{url => <<"https://pkg.packagemaze.com/acme/hex">>,oauth_exchange => false}}}.`+"\n"; got != want {
+		t.Errorf("HexConfig = %s\nwant        %s", got, want)
+	}
+	if got, want := RebarConfig(feed, ""), `#{<<"hexpm">> => #{api_url => <<"https://pkg.packagemaze.com/acme/hex/api">>,repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
+		t.Errorf("RebarConfig = %s\nwant          %s", got, want)
 	}
 }
