@@ -353,6 +353,7 @@ place of Hex.pm's keys. The variables it sets are:
 | `HEX_API_URL` | `<Feed URL>/api` |
 | `HEX_API_KEY` | the Token, for the API |
 | `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN` | `0`, which keeps the registry checks on |
+| `HEX_UNSAFE_HTTPS` | `0`, which keeps Mix's check of the server's certificate on |
 | `HEX_HOME` | a private directory whose `hex.config` holds the public key |
 | `REBAR_GLOBAL_CONFIG_DIR`, `REBAR_CACHE_DIR` | the same for Rebar3, which does not read `HEX_HOME` |
 
@@ -363,16 +364,20 @@ Rebar3 reads it from the Feed too, with that repository's own check settings.
 Packages have to be signed for a repository named `hexpm`, which both clients
 check.
 
-Your own `~/.hex`, `~/.config/rebar3`, and `~/.cache/rebar3` are neither read
-nor changed while the command runs. That keeps Hex.pm packages and Feed
-packages of the same name apart, and it means that the command:
+Your own `~/.hex` and `~/.cache/rebar3` are neither read nor changed while the
+command runs. From `~/.config/rebar3`, Rebar3 reads only its TLS and proxy
+settings. That keeps Hex.pm packages and Feed packages of the same name apart,
+and it means that the command:
 
 - starts with an empty package cache and downloads every package it needs;
 - does not see your Hex.pm login, your organizations, or repositories you added
   with `mix hex.repo add`;
 - does not see settings from your global `hex.config`, such as `cooldown` or
   `policy`: put them in `mix.exs` or in their `HEX_*` variables;
-- does not see your global `rebar.config`.
+- does not see your global `rebar.config`, except for Rebar3's TLS and proxy
+  settings. `{ssl_verify, false}` there turns off the check of the server's
+  certificate. Remove it: without that check, Rebar3 can send the Token to a
+  server that only pretends to be the Feed.
 
 A `--purpose publish` Token can publish to the Feed but not read from it, so
 with that purpose the command does not fetch the public key, and packages

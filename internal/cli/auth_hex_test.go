@@ -98,6 +98,7 @@ func TestAuthExecRunsNothingWithoutTheHexFeedsPublicKey(t *testing.T) {
 // A publish Token may not read the Feed, its public key included.
 func TestAuthExecPublishesToAHexFeedWithoutItsPublicKey(t *testing.T) {
 	h := newExecHarness(t, hexFeedResponse)
+	h.inherited = []string{"HEX_UNSAFE_HTTPS=1"}
 	h.feed = func(writer http.ResponseWriter, request *http.Request) {
 		t.Errorf("a publish Token was used to read %s", request.URL.Path)
 		writer.WriteHeader(http.StatusUnauthorized)
@@ -117,7 +118,7 @@ func TestAuthExecPublishesToAHexFeedWithoutItsPublicKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err = %v\nstderr: %s", err, stderr)
 	}
-	if env := h.child.env; env["HEX_API_KEY"] != execToken || env["HEX_UNSAFE_REGISTRY"] != "0" || env["HEX_NO_VERIFY_REPO_ORIGIN"] != "0" {
+	if env := h.child.env; env["HEX_API_KEY"] != execToken || env["HEX_UNSAFE_REGISTRY"] != "0" || env["HEX_NO_VERIFY_REPO_ORIGIN"] != "0" || env["HEX_UNSAFE_HTTPS"] != "0" {
 		t.Errorf("env = %v", env)
 	}
 	h.assertWorkspaceRemoved()

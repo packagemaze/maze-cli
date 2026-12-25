@@ -589,3 +589,43 @@ func TestHexAdviceNamesOnlyWorkingSetups(t *testing.T) {
 		t.Fatalf("remediation = %q", got)
 	}
 }
+
+// With no client file to say so, only the answers tell that a Feed is a Hex
+// Feed: it has no npm address and refuses a PyPI client whatever the Token.
+func TestExplicitHexFeedIsAskedAsAHexClientAfterAPyPIRefusal(t *testing.T) {
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		asked = append(asked, request.URL.Path)
+		switch {
+		case request.URL.Path == "/acme/hex/-/whoami":
+			writer.WriteHeader(http.StatusNotFound)
+		case request.URL.Path == "/acme/hex/public_key" && request.Header.Get("Authorization") == "pm_good":
+			_, _ = writer.Write([]byte(fixtureHexPublicKey))
+		default:
+			writer.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer server.Close()
+	for _, test := range []struct {
+		token  string
+		code   string
+		status Status
+		said   string
+	}{
+		{"pm_good", "read_token_ready", StatusPass, "/acme/hex/public_key answered HTTP 200"},
+		{"pm_bad", "read_token_rejected", StatusFail, "HTTP 401 from " + server.URL + "/acme/hex/simple/"},
+	} {
+		asked = nil
+		config := Config{Dir: writeFixture(t, nil), Feed: "acme/hex", PackageClientURL: server.URL, AllowInsecureLocalhost: true}
+		report, _, err := Run(context.Background(), config, Dependencies{Env: mapEnv(map[string]string{"MAZE_TOKEN": test.token}), Prober: NewHTTPProber(server.Client(), true)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found := requireCode(t, report, test.code, test.status); !strings.Contains(found.Summary, test.said) {
+			t.Errorf("%s: %s", test.token, found.Summary)
+		}
+		if got := strings.Join(asked, " "); got != "/acme/hex/-/whoami /acme/hex/simple/ /acme/hex/public_key" {
+			t.Errorf("%s: asked %s", test.token, got)
+		}
+	}
+}
