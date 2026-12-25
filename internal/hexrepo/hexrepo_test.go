@@ -2,7 +2,7 @@ package hexrepo
 
 import (
 	"net/url"
-	"strings"
+	"slices"
 	"testing"
 )
 
@@ -36,7 +36,7 @@ func TestConfigurationReplacesTheRootKeysAndHoldsNoToken(t *testing.T) {
 	if got, want := HexConfig(feed, "KEY\n"), `{'$repos',#{<<"hexpm">> => #{url => <<"https://pkg.packagemaze.com/acme/hex">>,public_key => <<"KEY\n">>,oauth_exchange => false}}}.`+"\n"; got != want {
 		t.Errorf("HexConfig = %s\nwant        %s", got, want)
 	}
-	if got, want := RebarConfig("KEY\n"), `#{<<"hexpm">> => #{repo_public_key => <<"KEY\n">>,repo_root_keys => undefined}}.`+"\n"; got != want {
+	if got, want := RebarConfig("KEY\n"), `#{<<"hexpm">> => #{repo_public_key => <<"KEY\n">>,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
 		t.Errorf("RebarConfig = %s\nwant          %s", got, want)
 	}
 }
@@ -51,6 +51,9 @@ func TestVariablesPointTheRepositoryAndTheAPIAtTheFeed(t *testing.T) {
 		"HEX_REPOS_KEY":          "secret",
 		"HEX_API_URL":            "https://pkg.packagemaze.com/acme/hex/api",
 		"HEX_API_KEY":            "secret",
+		// Set, because Hex falls back to mix.exs for a variable that is missing.
+		"HEX_UNSAFE_REGISTRY":       "0",
+		"HEX_NO_VERIFY_REPO_ORIGIN": "0",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("variables = %v", got)
@@ -60,10 +63,12 @@ func TestVariablesPointTheRepositoryAndTheAPIAtTheFeed(t *testing.T) {
 			t.Errorf("%s = %q, want %q", name, got[name], value)
 		}
 	}
-	cleared := strings.Join(Cleared(), " ")
-	for _, name := range []string{"HEX_UNSAFE_REGISTRY", "HEX_NO_VERIFY_REPO_ORIGIN", "REBAR_NO_VERIFY_REPO_ORIGIN"} {
-		if !strings.Contains(cleared, name) {
-			t.Errorf("%s, which turns a registry check off, is not cleared", name)
+	for _, name := range Cleared() {
+		if _, ok := got[name]; ok {
+			t.Errorf("%s is both set and cleared", name)
 		}
+	}
+	if !slices.Contains(Cleared(), "REBAR_NO_VERIFY_REPO_ORIGIN") {
+		t.Error("REBAR_NO_VERIFY_REPO_ORIGIN, which turns a registry check off, is not cleared")
 	}
 }

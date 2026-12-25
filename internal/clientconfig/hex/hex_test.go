@@ -51,20 +51,22 @@ func TestContributorConfiguresHexAndRebar3InSeparatePrivateDirectories(t *testin
 	}
 	rebar := filepath.Join("private", "rebar3")
 	for name, want := range map[string]string{
-		"HEX_HOME":                filepath.Join("private", "hex"),
-		"REBAR_GLOBAL_CONFIG_DIR": rebar,
-		"REBAR_CACHE_DIR":         rebar,
-		"HEX_TRUSTED_MIRROR_URL":  "https://pkg.packagemaze.com/acme/hex",
-		"HEX_REPOS_KEY":           token,
-		"HEX_API_URL":             "https://pkg.packagemaze.com/acme/hex/api",
-		"HEX_API_KEY":             token,
+		"HEX_HOME":                  filepath.Join("private", "hex"),
+		"REBAR_GLOBAL_CONFIG_DIR":   rebar,
+		"REBAR_CACHE_DIR":           rebar,
+		"HEX_TRUSTED_MIRROR_URL":    "https://pkg.packagemaze.com/acme/hex",
+		"HEX_REPOS_KEY":             token,
+		"HEX_API_URL":               "https://pkg.packagemaze.com/acme/hex/api",
+		"HEX_API_KEY":               token,
+		"HEX_UNSAFE_REGISTRY":       "0",
+		"HEX_NO_VERIFY_REPO_ORIGIN": "0",
 	} {
 		if set[name] != want {
 			t.Errorf("%s = %q, want %q", name, set[name], want)
 		}
 	}
 	if len(files) != 2 || !strings.Contains(files["hex/hex.config"], `public_key => <<"PEM\n">>`) ||
-		!strings.Contains(files["rebar3/.config/rebar3/hex.config"], `repo_public_key => <<"PEM\n">>`) {
+		!strings.Contains(files["rebar3/.config/rebar3/hex.config"], `repo_public_key => <<"PEM\n">>,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true`) {
 		t.Errorf("files = %v", files)
 	}
 	for name, content := range files {
@@ -72,7 +74,7 @@ func TestContributorConfiguresHexAndRebar3InSeparatePrivateDirectories(t *testin
 			t.Errorf("%s holds the Token", name)
 		}
 	}
-	if !strings.Contains(strings.Join(contribution.Clear, " "), "HEX_UNSAFE_REGISTRY") {
+	if !strings.Contains(strings.Join(contribution.Clear, " "), "REBAR_NO_VERIFY_REPO_ORIGIN") {
 		t.Errorf("cleared = %v", contribution.Clear)
 	}
 }

@@ -344,8 +344,8 @@ maze auth exec --feed <organization>/<feed> --purpose install -- rebar3 compile
 
 It first reads the Feed's public key from `<Feed URL>/public_key` with the
 Token, following no redirect, and stops if the answer is not an RSA public
-key. Both clients then check every registry file against that key in place of
-Hex.pm's keys. The variables it sets are:
+key. Both clients then check the registry files of `hexpm` against that key in
+place of Hex.pm's keys. The variables it sets are:
 
 | Variable | Value |
 | --- | --- |
@@ -353,13 +353,16 @@ Hex.pm's keys. The variables it sets are:
 | `HEX_REPOS_KEY` | the Token, for the repository |
 | `HEX_API_URL` | `<Feed URL>/api` |
 | `HEX_API_KEY` | the Token, for the API |
+| `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN` | `0`, which keeps the registry checks on |
 | `HEX_HOME` | a private directory whose `hex.config` holds the public key |
 | `REBAR_GLOBAL_CONFIG_DIR`, `REBAR_CACHE_DIR` | the same for Rebar3, which does not read `HEX_HOME` |
 
-It removes inherited `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN`, and
-`REBAR_NO_VERIFY_REPO_ORIGIN`, which would turn those checks off, and
-`HEX_OTP`. Packages have to be signed for a repository named `hexpm`, which
-both clients check.
+Settings in `mix.exs`, or for `hexpm` in `rebar.config`, cannot turn those
+checks off for the command. It removes inherited `REBAR_NO_VERIFY_REPO_ORIGIN`,
+which would, and `HEX_OTP`. Remove any other Hex repository from `rebar.config`:
+Rebar3 reads it from the Feed too, with that repository's own check settings.
+Packages have to be signed for a repository named `hexpm`, which both clients
+check.
 
 Your own `~/.hex`, `~/.config/rebar3`, and `~/.cache/rebar3` are neither read
 nor changed while the command runs. That keeps Hex.pm packages and Feed
@@ -556,10 +559,11 @@ exit code is non-zero only when a check failed.
 It reads the committed package-client configuration in the directory and its
 parents up to the repository root: `.npmrc`, `.yarnrc.yml`, `bunfig.toml`,
 `pnpm-workspace.yaml`, `package.json` (`publishConfig`), `requirements*.txt`,
-`pip.conf`, `pyproject.toml` (uv, Poetry, PDM), `uv.toml`, `Pipfile`, and
-`.github/workflows/*.yml` steps that use `packagemaze/setup-maze`. It also reads
-index variables such as `PIP_INDEX_URL` and `NPM_CONFIG_REGISTRY`. From those
-it says which Feed the repository points at, or that none does.
+`pip.conf`, `pyproject.toml` (uv, Poetry, PDM), `uv.toml`, `Pipfile`,
+`mix.exs`, `mix.lock`, `rebar.config`, and `.github/workflows/*.yml` steps that
+use `packagemaze/setup-maze` or Hex settings. It also reads index variables such
+as `PIP_INDEX_URL` and `NPM_CONFIG_REGISTRY`, and in a Hex project the `HEX_`
+variables. From those it says which Feed the repository points at, or that none does.
 
 Every check has a stable `code`, a `status` (`pass`, `warning`, `fail`), a
 `summary` of what was observed, and a `remediation` naming the next step. The
@@ -583,16 +587,50 @@ checks are Feed Doctor's vocabulary applied locally:
 With a Token set, the command makes one read-only request per configured Feed,
 exactly as that Feed's package client would: `GET <Feed Base URL>-/whoami` with
 the Token as a Bearer credential for npm Feeds, `GET <Feed Base URL>simple/`
-with `__token__` Basic credentials for PyPI Feeds. The answer proves the Token
+with `__token__` Basic credentials for PyPI Feeds, `GET <Feed Base URL>public_key`
+with the Token as the whole `Authorization` value for Hex Feeds. The answer proves the Token
 is accepted for reads (`read_token_ready`), rejected
 (`read_token_rejected`), paused (`read_token_paused`), or that no Feed answers
-at that address (`feed_not_found`). PackageMaze deliberately does not tell
-package clients why a Token was rejected, and the report says so. The one
+at that address (`feed_not_found`). A refusal does not say whether the
+Token cannot read the Feed or no such Feed exists, so the report names both. The one
 exception is a paused Token: while an Organization requires single sign-on, a
 member's own Token is paused until that member signs in through the
 Organization's identity provider once, and the report gives PackageMaze's own
 sentence saying so, on one line, with any Token value redacted. `--offline` skips the request
 and reads no saved profile unless `--profile` names one.
+
+### Hex projects
+
+For Mix (Hex 2.8.0 or later) and Rebar3 (3.28.1 or later, with `rebar3_hex`
+7.5.1 or later), `maze doctor` checks:
+
+- repository URLs, without a trailing slash: the Feed URL itself for a
+  repository the client calls `hexpm`, or `<feed>/repos/<name>` for one it calls
+  `<name>`. The APIs are `<feed>/api` and `<feed>/api/repos/<name>`. A name that
+  does not match its URL fails the client's origin check;
+- mirror settings: `HEX_TRUSTED_MIRROR_URL` wins over `HEX_MIRROR`, so setting
+  both is fine, but a Feed set only as `HEX_MIRROR` fails because Mix sends that
+  kind of mirror no Token;
+- a repository key that Mix would exchange at hex.pm because no Feed
+  API URL is set and `--no-oauth-exchange` was not used;
+- the Feed's public key: Hex clients verify `hexpm` with Hex.pm's own keys until
+  they are given another. A missing `repo_public_key` in `rebar.config` is
+  reported; Mix keeps the key in user-level configuration, so for a mirror
+  setting the report says it was not determined;
+- `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN`, and their `mix.exs` and
+  `rebar.config` forms, reported as `registry_verification_disabled`;
+- literal keys in `mix.exs`, `rebar.config`, and workflows. A reference such as
+  `${{ secrets.HEX_API_KEY }}` is correct and is not reported;
+- repositories in `rebar.config` that let Rebar3 take packages from elsewhere.
+
+`mix.exs` is code and is never run: only literal values in its `hex:` list are
+read, and the report lists anything computed under `not_checked`. `mix.lock`
+names repositories, not URLs, and a mirror keeps the name `hexpm`, so the
+report never says where a locked package came from. Repositories saved with
+`mix hex.repo add` are user-level configuration and are not read.
+
+When the Token is accepted, the report gives the `SHA256:` fingerprint of the
+Feed's public key, in the form `--fetch-public-key` expects.
 
 Security notes specific to `maze doctor`:
 
@@ -603,8 +641,8 @@ Security notes specific to `maze doctor`:
   stacks). A URL on any other host is reported as not PackageMaze and is never
   requested.
 - It does not read user-level client configuration (`~/.npmrc`, pip or uv
-  credentials, Poetry's auth store); the report lists that under
-  `not_checked`.
+  credentials, Poetry's auth store, `~/.hex/hex.config`); the report lists that
+  under `not_checked`.
 
 ## GitHub Actions
 

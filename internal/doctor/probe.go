@@ -42,7 +42,9 @@ type ProbeResult struct {
 	// Reason is PackageMaze's own sentence for a paused Token, redacted and
 	// made safe to print on one line; empty for every other outcome.
 	Reason string
-	Err    error
+	// Fingerprint is the SHA256: fingerprint of a Hex Feed's public key.
+	Fingerprint string
+	Err         error
 }
 
 // Prober makes the one read-only request a package client would make with the
@@ -70,11 +72,15 @@ func NewHTTPProber(httpClient *http.Client, allowInsecureLocalhost bool) *HTTPPr
 	return &HTTPProber{allowInsecureLocalhost: allowInsecureLocalhost, httpClient: &client}
 }
 
-// probeURL is the npm whoami control or the PyPI Simple API root: both need a
-// Token with Read access to the Feed and neither changes anything.
+// probeURL is the npm whoami control, the PyPI Simple API root, or the Hex
+// repository's public key: each needs a Token with Read access to the Feed and
+// none changes anything.
 func probeURL(feed Feed, protocol ArtifactProtocol) string {
-	if protocol == ProtocolPyPI {
+	switch protocol {
+	case ProtocolPyPI:
 		return feed.SimpleURL()
+	case ProtocolHex:
+		return feed.HexPublicKeyURL()
 	}
 	return feed.BaseURL + "-/whoami"
 }
@@ -99,6 +105,9 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 				probeSecrets = append(probeSecrets, rawCreds)
 			}
 		}
+	} else if request.Protocol == ProtocolHex {
+		// Hex sends the key as the whole header value, with no scheme.
+		httpRequest.Header.Set("Authorization", request.Token)
 	} else {
 		httpRequest.Header.Set("Accept", "application/json")
 		httpRequest.Header.Set("Authorization", "Bearer "+request.Token)
@@ -114,6 +123,15 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 	result := ProbeResult{StatusCode: response.StatusCode}
 	body := io.LimitReader(response.Body, 64*1024)
 	switch {
+	case response.StatusCode == http.StatusOK && request.Protocol == ProtocolHex:
+		key, err := readHexPublicKey(response.Body)
+		if err != nil {
+			result.Outcome = ProbeUnexpected
+			result.Err = fmt.Errorf("HTTP 200, but %w", err)
+			break
+		}
+		result.Outcome = ProbeAccepted
+		result.Fingerprint = hexFingerprint(key)
 	case response.StatusCode == http.StatusOK:
 		result.Outcome = ProbeAccepted
 		if request.Protocol != ProtocolPyPI {
@@ -130,6 +148,9 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 			result.Outcome = ProbeTokenPaused
 			result.Reason = reason
 		}
+	case response.StatusCode == http.StatusNotFound && request.Protocol == ProtocolHex:
+		// A Hex Feed does not reveal whether it exists, so neither does the report.
+		result.Outcome = ProbeTokenRejected
 	case response.StatusCode == http.StatusNotFound:
 		result.Outcome = ProbeFeedNotFound
 	case response.StatusCode == http.StatusTooManyRequests:
@@ -163,8 +184,8 @@ func pausedReason(body io.Reader, secrets ...string) string {
 }
 
 // probeCheck turns one probe into the check a person or agent acts on. A
-// rejected Token is reported as exactly that: PackageMaze deliberately does not
-// tell package clients whether a Token is revoked, expired, or for another Feed.
+// refusal is reported as exactly that: it does not say whether the Token is
+// revoked, expired, or for another Feed, or whether the Feed exists at all.
 // A paused Token is the one refusal PackageMaze explains, in its own words.
 func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source tokensource.Source) Check {
 	target := probeURL(feed, protocol)
@@ -174,18 +195,19 @@ func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source
 		if result.Username != "" {
 			as = fmt.Sprintf(" as %s", result.Username)
 		}
-		return check(
-			"read_token_ready",
-			StatusPass,
-			fmt.Sprintf("PackageMaze accepts %s for reads from Feed %s%s (%s answered HTTP 200).", source.Label(), feed.Slug(), as, target),
-			"No action needed.",
-		).forFeed(feed)
+		remediation := "No action needed."
+		summary := fmt.Sprintf("PackageMaze accepts %s for reads from Feed %s%s (%s answered HTTP 200).", source.Label(), feed.Slug(), as, target)
+		if result.Fingerprint != "" {
+			summary += fmt.Sprintf(" The Feed's public key has fingerprint %s.", result.Fingerprint)
+			remediation = "No action needed. Before you pass the fingerprint to --fetch-public-key, compare it with the one PackageMaze shows for the Feed."
+		}
+		return check("read_token_ready", StatusPass, summary, remediation).forFeed(feed)
 	case ProbeTokenRejected:
 		return check(
 			"read_token_rejected",
 			StatusFail,
-			fmt.Sprintf("PackageMaze rejected %s for Feed %s (HTTP %d from %s). PackageMaze does not say why: the Token may be revoked, expired, created for another Feed, or without Read access.", source.Label(), feed.Slug(), result.StatusCode, target),
-			rejectedFix(source, feed),
+			fmt.Sprintf("PackageMaze refused %s for Feed %s (HTTP %d from %s). Either the Token cannot read that Feed (it may be revoked, expired, created for another Feed, or without Read access) or no such Feed exists; the answer does not say which.", source.Label(), feed.Slug(), result.StatusCode, target),
+			"Check the Organization and Feed names first. If they are right: "+rejectedFix(source, feed),
 		).forFeed(feed)
 	case ProbeTokenPaused:
 		return check(

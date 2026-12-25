@@ -21,6 +21,7 @@ type ArtifactProtocol string
 const (
 	ProtocolNpm     ArtifactProtocol = "npm"
 	ProtocolPyPI    ArtifactProtocol = "pypi"
+	ProtocolHex     ArtifactProtocol = "hex"
 	ProtocolUnknown ArtifactProtocol = ""
 )
 
@@ -30,6 +31,9 @@ const (
 	DocsSetUpNpmAndPnpm    = "https://www.packagemaze.com/docs/set-up-npm-and-pnpm/"
 	DocsSetUpPipUvPoetry   = "https://www.packagemaze.com/docs/set-up-pip-uv-and-poetry/"
 	DocsSetUpCI            = "https://www.packagemaze.com/docs/set-up-ci/"
+	DocsHexConfig          = "https://hex.hexdocs.pm/Mix.Tasks.Hex.Config.html"
+	DocsHexRepositories    = "https://hex.hexdocs.pm/Mix.Tasks.Hex.Repo.html"
+	DocsRebar3Hex          = "https://rebar3.org/docs/package_management/hex_package_management/"
 )
 
 const (
@@ -57,6 +61,20 @@ func (f Feed) LegacyURL() string {
 	return f.BaseURL + "legacy/"
 }
 
+// HexRepositoryURL is the Feed as a Hex repository. It has no trailing slash
+// because Hex clients add their own before each path.
+func (f Feed) HexRepositoryURL() string {
+	return strings.TrimSuffix(f.BaseURL, "/")
+}
+
+func (f Feed) HexAPIURL() string {
+	return f.BaseURL + "api"
+}
+
+func (f Feed) HexPublicKeyURL() string {
+	return f.BaseURL + "public_key"
+}
+
 // Declaration is one place a package client is told where to install from or
 // publish to: a setting in a committed file, an environment variable, or a
 // setup-maze step in a workflow. URL never carries credentials.
@@ -67,6 +85,9 @@ type Declaration struct {
 	Setting  string           `json:"setting"`
 	URL      string           `json:"url,omitempty"`
 	Feed     *Feed            `json:"feed,omitempty"`
+
+	// hexJob marks a setup-maze step whose job runs Mix or Rebar3.
+	hexJob bool
 }
 
 // committed says whether a repository file, rather than a workflow step or the
@@ -119,6 +140,9 @@ type Report struct {
 	NotChecked    []NotChecked  `json:"not_checked,omitempty"`
 	NextStep      string        `json:"next_step"`
 	Docs          []string      `json:"docs"`
+
+	// hex says Hex files or settings were read.
+	hex bool
 }
 
 func (r Report) Failed() bool {
