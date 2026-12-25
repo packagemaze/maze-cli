@@ -344,8 +344,8 @@ maze auth exec --feed <organization>/<feed> --purpose install -- rebar3 compile
 
 It first reads the Feed's public key from `<Feed URL>/public_key` with the
 Token, following no redirect, and stops if the answer is not an RSA public
-key. Both clients then check every registry file against that key in place of
-Hex.pm's keys. The variables it sets are:
+key. Both clients then check the registry files of `hexpm` against that key in
+place of Hex.pm's keys. The variables it sets are:
 
 | Variable | Value |
 | --- | --- |
@@ -353,13 +353,16 @@ Hex.pm's keys. The variables it sets are:
 | `HEX_REPOS_KEY` | the Token, for the repository |
 | `HEX_API_URL` | `<Feed URL>/api` |
 | `HEX_API_KEY` | the Token, for the API |
+| `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN` | `0`, which keeps the registry checks on |
 | `HEX_HOME` | a private directory whose `hex.config` holds the public key |
 | `REBAR_GLOBAL_CONFIG_DIR`, `REBAR_CACHE_DIR` | the same for Rebar3, which does not read `HEX_HOME` |
 
-It removes inherited `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN`, and
-`REBAR_NO_VERIFY_REPO_ORIGIN`, which would turn those checks off, and
-`HEX_OTP`. Packages have to be signed for a repository named `hexpm`, which
-both clients check.
+Settings in `mix.exs`, or for `hexpm` in `rebar.config`, cannot turn those
+checks off for the command. It removes inherited `REBAR_NO_VERIFY_REPO_ORIGIN`,
+which would, and `HEX_OTP`. Remove any other Hex repository from `rebar.config`:
+Rebar3 reads it from the Feed too, with that repository's own check settings.
+Packages have to be signed for a repository named `hexpm`, which both clients
+check.
 
 Your own `~/.hex`, `~/.config/rebar3`, and `~/.cache/rebar3` are neither read
 nor changed while the command runs. That keeps Hex.pm packages and Feed
