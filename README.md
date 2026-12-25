@@ -333,9 +333,8 @@ when there is one PyPI Feed, and uv's deprecated `UV_INDEX_URL` and
 `UV_EXTRA_INDEX_URL` always are, so the named Feeds are the only indexes.
 
 For a Hex Feed it configures Hex 2.8.0 or later (Mix) and Rebar3 3.28.1 or
-later, with `rebar3_hex` 7.5.1 or later for publishing. The Feed takes the
-place of the `hexpm` repository, so `mix.exs`, `rebar.config`, and lockfiles
-need no change:
+later. The Feed takes the place of the `hexpm` repository, so `mix.exs`,
+`rebar.config`, and lockfiles need no change:
 
 ```sh
 maze auth exec --feed <organization>/<feed> --purpose install -- mix deps.get
@@ -373,8 +372,30 @@ packages of the same name apart, and it means that the command:
   with `mix hex.repo add`;
 - does not see settings from your global `hex.config`, such as `cooldown` or
   `policy`: put them in `mix.exs` or in their `HEX_*` variables;
-- does not see your global `rebar.config`: list `rebar3_hex` under
-  `project_plugins` in the project's `rebar.config` to publish.
+- does not see your global `rebar.config`.
+
+A `--purpose publish` Token can publish to the Feed but not read from it, so
+with that purpose the command does not fetch the public key, and packages
+cannot be installed. Fetch the dependencies first, with `--purpose install`,
+then publish with Mix:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose install -- mix deps.get
+maze auth exec --feed <organization>/<feed> --purpose publish -- mix hex.publish --yes
+```
+
+Rebar3 cannot publish with `--purpose publish` alone: it reads the
+`rebar3_hex` plugin from the Feed on every run. List `rebar3_hex` 7.5.1 or
+later under `project_plugins` in the project's `rebar.config`, get a publish
+Token with `maze auth exchange-oidc`, and pass it as `HEX_API_KEY` to a command
+that has an install Token:
+
+```sh
+PUBLISH_TOKEN="$(maze auth exchange-oidc --feed <organization>/<feed> --purpose publish)"
+export PUBLISH_TOKEN
+maze auth exec --feed <organization>/<feed> --purpose install -- \
+  sh -c 'HEX_API_KEY="$PUBLISH_TOKEN" rebar3 hex publish package --yes'
+```
 
 A command takes one Hex Feed, because Rebar3 applies these variables to every
 repository; it can be combined with npm and PyPI Feeds. Hex may print `Failed

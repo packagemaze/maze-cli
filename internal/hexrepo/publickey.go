@@ -23,6 +23,12 @@ const (
 // PublicKeySource returns a Feed's RSA public key as PEM.
 type PublicKeySource func(reference string, feedURL *url.URL, token string) (string, error)
 
+// NoPublicKey is the source for a Token that cannot install: it returns an
+// empty key, which leaves Hex.pm's keys in the clients' configuration.
+func NoPublicKey(string, *url.URL, string) (string, error) {
+	return "", nil
+}
+
 // FetchPublicKey reads the key from the Feed itself, with the Token. It
 // follows no redirect, so the Token goes only to the Feed's own origin.
 func FetchPublicKey(ctx context.Context, client *http.Client) PublicKeySource {

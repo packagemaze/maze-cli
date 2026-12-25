@@ -84,11 +84,41 @@ func TestAuthExecConfiguresAHexFeedAndCleansUp(t *testing.T) {
 }
 
 func TestAuthExecRunsNothingWithoutTheHexFeedsPublicKey(t *testing.T) {
+	for _, purpose := range []string{"install", "docker-build", "test"} {
+		h := newExecHarness(t, hexFeedResponse)
+		h.feed = func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusUnauthorized) }
+		_, _, err := h.execute("--feed", "acme/hex", "--purpose", purpose, "--", "mix", "deps.get")
+		if err == nil || !strings.Contains(err.Error(), "fetch the public key of Feed acme/hex") || strings.Contains(err.Error(), execToken) || h.child != nil {
+			t.Fatalf("%s: err = %v, ran = %v", purpose, err, h.child != nil)
+		}
+		h.assertWorkspaceRemoved()
+	}
+}
+
+// A publish Token may not read the Feed, its public key included.
+func TestAuthExecPublishesToAHexFeedWithoutItsPublicKey(t *testing.T) {
 	h := newExecHarness(t, hexFeedResponse)
-	h.feed = func(writer http.ResponseWriter, _ *http.Request) { writer.WriteHeader(http.StatusNotFound) }
-	_, _, err := h.execute("--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get")
-	if err == nil || !strings.Contains(err.Error(), "fetch the public key of Feed acme/hex") || strings.Contains(err.Error(), execToken) || h.child != nil {
-		t.Fatalf("err = %v, ran = %v", err, h.child != nil)
+	h.feed = func(writer http.ResponseWriter, request *http.Request) {
+		t.Errorf("a publish Token was used to read %s", request.URL.Path)
+		writer.WriteHeader(http.StatusUnauthorized)
+	}
+	h.inspect = func(env map[string]string) {
+		for path, want := range map[string]string{
+			filepath.Join(env["HEX_HOME"], "hex.config"):                                     "oauth_exchange => false",
+			filepath.Join(env["REBAR_GLOBAL_CONFIG_DIR"], ".config", "rebar3", "hex.config"): "repo_verify => true",
+		} {
+			content, err := os.ReadFile(path)
+			if err != nil || !strings.Contains(string(content), want) || strings.Contains(string(content), "public_key") {
+				t.Errorf("%s = %s, err = %v", path, content, err)
+			}
+		}
+	}
+	_, stderr, err := h.execute("--feed", "acme/hex", "--purpose", "publish", "--", "mix", "hex.publish", "--yes")
+	if err != nil {
+		t.Fatalf("err = %v\nstderr: %s", err, stderr)
+	}
+	if env := h.child.env; env["HEX_API_KEY"] != execToken || env["HEX_UNSAFE_REGISTRY"] != "0" || env["HEX_NO_VERIFY_REPO_ORIGIN"] != "0" {
+		t.Errorf("env = %v", env)
 	}
 	h.assertWorkspaceRemoved()
 }

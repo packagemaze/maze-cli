@@ -34,8 +34,12 @@ func packageClientContributors(hexPublicKey hexrepo.PublicKeySource) clientconfi
 }
 
 // feedPublicKey reads a Feed's public key with the HTTP client and time limit
-// the Token exchange used.
+// the Token exchange used. A publish Token may not read the key, and has no use
+// for it: publish is the one purpose whose Token cannot install.
 func feedPublicKey(ctx context.Context, deps auth.Dependencies, resolved auth.ResolvedConfig) hexrepo.PublicKeySource {
+	if resolved.Purpose == "publish" {
+		return hexrepo.NoPublicKey
+	}
 	client := deps.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: resolved.Timeout}

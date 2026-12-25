@@ -72,3 +72,14 @@ func TestVariablesPointTheRepositoryAndTheAPIAtTheFeed(t *testing.T) {
 		t.Error("REBAR_NO_VERIFY_REPO_ORIGIN, which turns a registry check off, is not cleared")
 	}
 }
+
+// Without the Feed's key the clients must keep Hex.pm's root keys, never none.
+func TestConfigurationWithoutAPublicKeyKeepsTheRootKeysAndTheChecks(t *testing.T) {
+	feed := mustURL(t, "https://pkg.packagemaze.com/acme/hex/")
+	if got, want := HexConfig(feed, ""), `{'$repos',#{<<"hexpm">> => #{url => <<"https://pkg.packagemaze.com/acme/hex">>,oauth_exchange => false}}}.`+"\n"; got != want {
+		t.Errorf("HexConfig = %s\nwant        %s", got, want)
+	}
+	if got, want := RebarConfig(""), `#{<<"hexpm">> => #{repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
+		t.Errorf("RebarConfig = %s\nwant          %s", got, want)
+	}
+}

@@ -73,19 +73,29 @@ func Cleared() []string {
 // HexConfig is Hex's configuration file: one Erlang term per setting. A
 // public_key of its own makes Hex drop Hex.pm's root keys for the repository.
 // Without oauth_exchange => false, Hex would trade the Token for an OAuth
-// token at the API before every install.
+// token at the API before every install. Without a publicKey, Hex keeps
+// Hex.pm's root keys and refuses the Feed's packages.
 func HexConfig(feedURL *url.URL, publicKey string) string {
-	return fmt.Sprintf("{'$repos',#{%s => #{url => %s,public_key => %s,oauth_exchange => false}}}.\n",
-		erlangBinary(repositoryName), erlangBinary(repositoryURL(feedURL)), erlangBinary(publicKey))
+	key := ""
+	if publicKey != "" {
+		key = "public_key => " + erlangBinary(publicKey) + ","
+	}
+	return fmt.Sprintf("{'$repos',#{%s => #{url => %s,%soauth_exchange => false}}}.\n",
+		erlangBinary(repositoryName), erlangBinary(repositoryURL(feedURL)), key)
 }
 
 // RebarConfig is Rebar3's repository settings file: one map. Rebar3 ignores
 // repo_public_key while the repository has root keys, so they are unset. The
 // file wins over the project's rebar.config, so it also keeps the registry
-// checks on.
+// checks on. Without a publicKey the root keys stay, so Rebar3 refuses the
+// Feed's packages.
 func RebarConfig(publicKey string) string {
-	return fmt.Sprintf("#{%s => #{repo_public_key => %s,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true}}.\n",
-		erlangBinary(repositoryName), erlangBinary(publicKey))
+	key := ""
+	if publicKey != "" {
+		key = "repo_public_key => " + erlangBinary(publicKey) + ",repo_root_keys => undefined,"
+	}
+	return fmt.Sprintf("#{%s => #{%srepo_verify => true,repo_verify_origin => true}}.\n",
+		erlangBinary(repositoryName), key)
 }
 
 func repositoryURL(feedURL *url.URL) string {
