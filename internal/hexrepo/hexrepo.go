@@ -48,7 +48,9 @@ type Var struct {
 // Variables point both clients at the Feed. HEX_TRUSTED_MIRROR_URL replaces
 // the repository URL and keeps the Token and signature checks, where
 // HEX_MIRROR drops the Token and, in Rebar3, the checks too. HEX_REPOS_KEY is
-// the Token for the repository and HEX_API_KEY for its HTTP API.
+// the Token for the repository and HEX_API_KEY for its HTTP API. The last two
+// keep Hex's registry checks on: a value here wins over the project's mix.exs,
+// where a missing one would not.
 func Variables(feedURL *url.URL, token string) []Var {
 	repository := repositoryURL(feedURL)
 	return []Var{
@@ -56,14 +58,16 @@ func Variables(feedURL *url.URL, token string) []Var {
 		{Name: "HEX_REPOS_KEY", Value: token},
 		{Name: "HEX_API_URL", Value: repository + "/api"},
 		{Name: "HEX_API_KEY", Value: token},
+		{Name: "HEX_UNSAFE_REGISTRY", Value: "0"},
+		{Name: "HEX_NO_VERIFY_REPO_ORIGIN", Value: "0"},
 	}
 }
 
-// Cleared lists inherited variables to remove: the switches that turn registry
-// signature or origin checks off, and a Hex.pm one-time password, which the
-// clients would send to the Feed.
+// Cleared lists inherited variables to remove: Rebar3's own switch for the
+// registry origin check, and a Hex.pm one-time password, which the clients
+// would send to the Feed.
 func Cleared() []string {
-	return []string{"HEX_UNSAFE_REGISTRY", "HEX_NO_VERIFY_REPO_ORIGIN", "REBAR_NO_VERIFY_REPO_ORIGIN", "HEX_OTP"}
+	return []string{"REBAR_NO_VERIFY_REPO_ORIGIN", "HEX_OTP"}
 }
 
 // HexConfig is Hex's configuration file: one Erlang term per setting. A
@@ -76,9 +80,11 @@ func HexConfig(feedURL *url.URL, publicKey string) string {
 }
 
 // RebarConfig is Rebar3's repository settings file: one map. Rebar3 ignores
-// repo_public_key while the repository has root keys, so they are unset.
+// repo_public_key while the repository has root keys, so they are unset. The
+// file wins over the project's rebar.config, so it also keeps the registry
+// checks on.
 func RebarConfig(publicKey string) string {
-	return fmt.Sprintf("#{%s => #{repo_public_key => %s,repo_root_keys => undefined}}.\n",
+	return fmt.Sprintf("#{%s => #{repo_public_key => %s,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true}}.\n",
 		erlangBinary(repositoryName), erlangBinary(publicKey))
 }
 
