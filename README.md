@@ -49,8 +49,13 @@ prints the Token.
 <organization>)"`) so `npm`, Yarn, and `pnpm` can read `${MAZE_TOKEN}` without
 plaintext credentials on disk; `maze auth token` prints the raw Token Secret
 for user-level credential helpers such as a `pnpm` `tokenHelper` wrapper script;
-`maze auth logout` deletes a saved profile and removes its Token from the OS
-keyring. `maze publish` and `maze doctor` read the saved OS keyring Token when
+`maze auth logout` revokes the saved Token on PackageMaze (`POST
+/v1/auth/token/revoke`), deletes its saved profile from `credentials.json`
+(keeping mode 0600), and removes its Token (plus unshared PyPI keyring entries)
+from the OS keyring; pass `--all` to log out of every saved profile. When the
+server cannot be reached, does not support self-revocation, or reports the Token
+is already expired or revoked, local credentials are still removed and the
+command reports whether server revocation succeeded. `maze publish` and `maze doctor` read the saved OS keyring Token when
 `MAZE_TOKEN` is unset. Each Feed gets the profile saved for its own
 Organization; `--profile <name>` picks the profile for its Organization's Feeds
 only. A profile never serves another Organization's Feeds. In CI a profile is
