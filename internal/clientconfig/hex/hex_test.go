@@ -60,6 +60,7 @@ func TestContributorConfiguresHexAndRebar3InSeparatePrivateDirectories(t *testin
 		"HEX_API_KEY":               token,
 		"HEX_UNSAFE_REGISTRY":       "0",
 		"HEX_NO_VERIFY_REPO_ORIGIN": "0",
+		"HEX_UNSAFE_HTTPS":          "0",
 	} {
 		if set[name] != want {
 			t.Errorf("%s = %q, want %q", name, set[name], want)

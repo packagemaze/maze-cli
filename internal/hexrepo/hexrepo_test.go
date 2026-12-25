@@ -55,6 +55,7 @@ func TestVariablesPointTheRepositoryAndTheAPIAtTheFeed(t *testing.T) {
 		// Set, because Hex falls back to mix.exs for a variable that is missing.
 		"HEX_UNSAFE_REGISTRY":       "0",
 		"HEX_NO_VERIFY_REPO_ORIGIN": "0",
+		"HEX_UNSAFE_HTTPS":          "0",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("variables = %v", got)

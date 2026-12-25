@@ -57,7 +57,7 @@ func runScript(t *testing.T, script string, commands string) (string, string, er
 	}
 	command := exec.Command(shell, "-c", ". "+dockerbundle.ShellQuote(secret)+" && "+commands)
 	command.Dir = dir
-	command.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + temporary, "HEX_UNSAFE_REGISTRY=1", "REBAR_NO_VERIFY_REPO_ORIGIN=1"}
+	command.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + temporary, "HEX_UNSAFE_REGISTRY=1", "HEX_UNSAFE_HTTPS=1", "REBAR_NO_VERIFY_REPO_ORIGIN=1"}
 	output, err := command.CombinedOutput()
 	if _, statErr := os.Stat(filepath.Join(dir, "pwned")); statErr == nil {
 		t.Error("a value in the script ran as a command")
@@ -79,7 +79,7 @@ printf 'HEX=%s\n' "$(cat "$HEX_HOME/hex.config")"
 printf 'REBAR=%s\n' "$(cat "$REBAR_GLOBAL_CONFIG_DIR/.config/rebar3/hex.config")"
 echo "MODES=$(ls -ld "$HEX_HOME" "$HEX_HOME/hex.config" "$REBAR_GLOBAL_CONFIG_DIR/.config/rebar3/hex.config" | cut -c1-10 | tr '\n' ' ')"
 echo "ENV=$HEX_TRUSTED_MIRROR_URL $HEX_REPOS_KEY $HEX_API_URL $HEX_API_KEY"
-echo "UNSAFE=$HEX_UNSAFE_REGISTRY $HEX_NO_VERIFY_REPO_ORIGIN ${REBAR_NO_VERIFY_REPO_ORIGIN:-}"
+echo "UNSAFE=$HEX_UNSAFE_REGISTRY $HEX_NO_VERIFY_REPO_ORIGIN $HEX_UNSAFE_HTTPS ${REBAR_NO_VERIFY_REPO_ORIGIN:-}"
 [ "$REBAR_CACHE_DIR" = "$REBAR_GLOBAL_CONFIG_DIR" ] && ! grep -r `+token+` "$PACKAGEMAZE_HEX_CONFIG_DIR" && echo NO_TOKEN_IN_FILES`)
 	if err != nil {
 		t.Fatalf("script failed: %v\n%s", err, output)
@@ -93,7 +93,7 @@ echo "UNSAFE=$HEX_UNSAFE_REGISTRY $HEX_NO_VERIFY_REPO_ORIGIN ${REBAR_NO_VERIFY_R
 		"REBAR=" + hexrepo.RebarConfig(feed, hostileKey),
 		"MODES=drwx------ -rw------- -rw------- \n",
 		"ENV=https://pkg.packagemaze.com/acme/hex " + token + " https://pkg.packagemaze.com/acme/hex/api " + token + "\n",
-		"UNSAFE=0 0 \n",
+		"UNSAFE=0 0 0 \n",
 		"NO_TOKEN_IN_FILES\n",
 	} {
 		if !strings.Contains(output, want) {

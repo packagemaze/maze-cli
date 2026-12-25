@@ -50,9 +50,9 @@ type Var struct {
 // HEX_MIRROR drops the Token and, in Rebar3, the checks too. HEX_REPOS_KEY is
 // the Token for the repository and HEX_API_KEY for its HTTP API. HEX_CDN is for
 // an older Rebar3, such as 3.27.0, which reads none of the others: it then asks
-// the Feed and is refused, where it would install from Hex.pm. The last two
-// keep Hex's registry checks on: a value here wins over the project's mix.exs,
-// where a missing one would not.
+// the Feed and is refused, where it would install from Hex.pm. The last three
+// keep Hex's registry checks and its check of the server's certificate on: a
+// value here wins over the project's mix.exs, where a missing one would not.
 func Variables(feedURL *url.URL, token string) []Var {
 	repository := repositoryURL(feedURL)
 	return []Var{
@@ -63,6 +63,7 @@ func Variables(feedURL *url.URL, token string) []Var {
 		{Name: "HEX_API_KEY", Value: token},
 		{Name: "HEX_UNSAFE_REGISTRY", Value: "0"},
 		{Name: "HEX_NO_VERIFY_REPO_ORIGIN", Value: "0"},
+		{Name: "HEX_UNSAFE_HTTPS", Value: "0"},
 	}
 }
 

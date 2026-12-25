@@ -353,6 +353,7 @@ place of Hex.pm's keys. The variables it sets are:
 | `HEX_API_URL` | `<Feed URL>/api` |
 | `HEX_API_KEY` | the Token, for the API |
 | `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN` | `0`, which keeps the registry checks on |
+| `HEX_UNSAFE_HTTPS` | `0`, which keeps Mix's check of the server's certificate on |
 | `HEX_HOME` | a private directory whose `hex.config` holds the public key |
 | `REBAR_GLOBAL_CONFIG_DIR`, `REBAR_CACHE_DIR` | the same for Rebar3, which does not read `HEX_HOME` |
 
