@@ -48,13 +48,16 @@ type Var struct {
 // Variables point both clients at the Feed. HEX_TRUSTED_MIRROR_URL replaces
 // the repository URL and keeps the Token and signature checks, where
 // HEX_MIRROR drops the Token and, in Rebar3, the checks too. HEX_REPOS_KEY is
-// the Token for the repository and HEX_API_KEY for its HTTP API. The last two
+// the Token for the repository and HEX_API_KEY for its HTTP API. HEX_CDN is for
+// an older Rebar3, such as 3.27.0, which reads none of the others: it then asks
+// the Feed and is refused, where it would install from Hex.pm. The last two
 // keep Hex's registry checks on: a value here wins over the project's mix.exs,
 // where a missing one would not.
 func Variables(feedURL *url.URL, token string) []Var {
 	repository := repositoryURL(feedURL)
 	return []Var{
 		{Name: "HEX_TRUSTED_MIRROR_URL", Value: repository},
+		{Name: "HEX_CDN", Value: repository},
 		{Name: "HEX_REPOS_KEY", Value: token},
 		{Name: "HEX_API_URL", Value: repository + "/api"},
 		{Name: "HEX_API_KEY", Value: token},
@@ -88,14 +91,14 @@ func HexConfig(feedURL *url.URL, publicKey string) string {
 // repo_public_key while the repository has root keys, so they are unset. The
 // file wins over the project's rebar.config, so it also keeps the registry
 // checks on. Without a publicKey the root keys stay, so Rebar3 refuses the
-// Feed's packages.
-func RebarConfig(publicKey string) string {
+// Feed's packages. api_url is for a Rebar3 that does not read HEX_API_URL.
+func RebarConfig(feedURL *url.URL, publicKey string) string {
 	key := ""
 	if publicKey != "" {
 		key = "repo_public_key => " + erlangBinary(publicKey) + ",repo_root_keys => undefined,"
 	}
-	return fmt.Sprintf("#{%s => #{%srepo_verify => true,repo_verify_origin => true}}.\n",
-		erlangBinary(repositoryName), key)
+	return fmt.Sprintf("#{%s => #{api_url => %s,%srepo_verify => true,repo_verify_origin => true}}.\n",
+		erlangBinary(repositoryName), erlangBinary(repositoryURL(feedURL)+"/api"), key)
 }
 
 func repositoryURL(feedURL *url.URL) string {

@@ -348,7 +348,7 @@ place of Hex.pm's keys. The variables it sets are:
 
 | Variable | Value |
 | --- | --- |
-| `HEX_TRUSTED_MIRROR_URL` | the Feed URL |
+| `HEX_TRUSTED_MIRROR_URL`, `HEX_CDN` | the Feed URL |
 | `HEX_REPOS_KEY` | the Token, for the repository |
 | `HEX_API_URL` | `<Feed URL>/api` |
 | `HEX_API_KEY` | the Token, for the API |
@@ -448,6 +448,9 @@ For a Hex Feed the secret ID is `packagemaze_hex`, or starts with it:
 RUN --mount=type=secret,id=packagemaze_hex \
     . /run/secrets/packagemaze_hex && mix deps.get
 ```
+
+The official `erlang` images ship an older Rebar3, which finds no packages in a
+Feed. Install 3.28.1 or later in the image first.
 
 The Hex bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
 sets for a Hex Feed. It carries the Feed's public key, read when the bundle is

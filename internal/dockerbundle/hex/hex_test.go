@@ -90,7 +90,7 @@ echo "UNSAFE=$HEX_UNSAFE_REGISTRY $HEX_NO_VERIFY_REPO_ORIGIN ${REBAR_NO_VERIFY_R
 	}
 	for _, want := range []string{
 		"HEX=" + hexrepo.HexConfig(feed, hostileKey),
-		"REBAR=" + hexrepo.RebarConfig(hostileKey),
+		"REBAR=" + hexrepo.RebarConfig(feed, hostileKey),
 		"MODES=drwx------ -rw------- -rw------- \n",
 		"ENV=https://pkg.packagemaze.com/acme/hex " + token + " https://pkg.packagemaze.com/acme/hex/api " + token + "\n",
 		"UNSAFE=0 0 \n",

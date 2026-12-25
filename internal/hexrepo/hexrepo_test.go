@@ -36,7 +36,7 @@ func TestConfigurationReplacesTheRootKeysAndHoldsNoToken(t *testing.T) {
 	if got, want := HexConfig(feed, "KEY\n"), `{'$repos',#{<<"hexpm">> => #{url => <<"https://pkg.packagemaze.com/acme/hex">>,public_key => <<"KEY\n">>,oauth_exchange => false}}}.`+"\n"; got != want {
 		t.Errorf("HexConfig = %s\nwant        %s", got, want)
 	}
-	if got, want := RebarConfig("KEY\n"), `#{<<"hexpm">> => #{repo_public_key => <<"KEY\n">>,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
+	if got, want := RebarConfig(feed, "KEY\n"), `#{<<"hexpm">> => #{api_url => <<"https://pkg.packagemaze.com/acme/hex/api">>,repo_public_key => <<"KEY\n">>,repo_root_keys => undefined,repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
 		t.Errorf("RebarConfig = %s\nwant          %s", got, want)
 	}
 }
@@ -47,6 +47,7 @@ func TestVariablesPointTheRepositoryAndTheAPIAtTheFeed(t *testing.T) {
 		got[v.Name] = v.Value
 	}
 	want := map[string]string{
+		"HEX_CDN":                "https://pkg.packagemaze.com/acme/hex",
 		"HEX_TRUSTED_MIRROR_URL": "https://pkg.packagemaze.com/acme/hex",
 		"HEX_REPOS_KEY":          "secret",
 		"HEX_API_URL":            "https://pkg.packagemaze.com/acme/hex/api",
@@ -79,7 +80,7 @@ func TestConfigurationWithoutAPublicKeyKeepsTheRootKeysAndTheChecks(t *testing.T
 	if got, want := HexConfig(feed, ""), `{'$repos',#{<<"hexpm">> => #{url => <<"https://pkg.packagemaze.com/acme/hex">>,oauth_exchange => false}}}.`+"\n"; got != want {
 		t.Errorf("HexConfig = %s\nwant        %s", got, want)
 	}
-	if got, want := RebarConfig(""), `#{<<"hexpm">> => #{repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
+	if got, want := RebarConfig(feed, ""), `#{<<"hexpm">> => #{api_url => <<"https://pkg.packagemaze.com/acme/hex/api">>,repo_verify => true,repo_verify_origin => true}}.`+"\n"; got != want {
 		t.Errorf("RebarConfig = %s\nwant          %s", got, want)
 	}
 }
