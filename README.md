@@ -678,6 +678,27 @@ to fail, and again only if they fail after one that worked. A refused certificat
 or any other 4xx ends the wait. If status checks are still failing when the wait times out, the error says
 that the publish result is unknown: PackageMaze may still finish it.
 
+For .NET packages, name the `.nupkg` files:
+
+```sh
+maze publish bin/Release/*.nupkg --feed <organization>/<nuget-feed>
+```
+
+A package can have up to 1 GiB. `maze` reads the ID and version of every package
+from its `.nuspec` before it sends the first one, and sends nothing when a file
+is not a .NET package, is too large, or has the same ID and version as another.
+Symbol packages (`.snupkg`) next to them are skipped with a line on stderr.
+
+A Publish Session holds one .NET package, so several are published one after
+another, in the given order. When one fails, `maze` starts no further one, exits
+non-zero, and prints on stderr which packages are published, which one failed or
+has an unknown result, and which were not started. Packages that are published
+stay published. Run the same command again to continue, or to learn an unknown
+result: a package that already arrived is not published twice. With more than one package, JSON output
+lists every file in `artifacts`, with the state `not_started` where that applies,
+and each session in `publish_sessions`; `publish_session_id` is the last one
+started.
+
 On a Feed with publish approval on, a publish holds its new versions until an
 Organization Admin approves the Run that published them. `maze publish` still
 succeeds and prints, on stderr, `<name>@<version> is waiting for an

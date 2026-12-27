@@ -268,7 +268,8 @@ func newPublishCommand(authDeps auth.Dependencies, publishDeps publishcmd.Depend
 		Short: "Publish artifacts to a PackageMaze Feed",
 		Long:  "Publish artifacts by asking PackageMaze for a backend-steered plan, uploading bytes, and waiting for Publish Finalization.",
 		Example: "  maze publish dist/* --feed your-org/your-feed\n" +
-			"  maze publish ./package-1.0.0.tgz --feed your-org/your-feed --json",
+			"  maze publish ./package-1.0.0.tgz --feed your-org/your-feed --json\n" +
+			"  maze publish bin/Release/*.nupkg --feed your-org/your-nuget-feed",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runDeps := publishDeps
@@ -292,7 +293,7 @@ func newPublishCommand(authDeps auth.Dependencies, publishDeps publishcmd.Depend
 			}
 			result, resolved, err := publishcmd.Run(cmd.Context(), config, args, runDeps, cmd.ErrOrStderr())
 			if err != nil {
-				if result.PublishSessionID != "" && resolved.FormatValue == publishcmd.FormatJSON {
+				if (result.PublishSessionID != "" || len(result.Artifacts) > 0) && resolved.FormatValue == publishcmd.FormatJSON {
 					_ = publishcmd.Write(result, resolved.FormatValue, cmd.OutOrStdout())
 				}
 				return err

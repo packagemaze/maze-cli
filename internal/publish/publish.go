@@ -125,8 +125,12 @@ type ResolvedConfig struct {
 type ArtifactFact struct {
 	ContentType string `json:"content_type"`
 	Filename    string `json:"filename"`
-	SHA256      string `json:"sha256"`
-	SizeBytes   int64  `json:"size_bytes"`
+	// PackageName and PackageVersion are set for .NET packages, whose file name
+	// does not always tell the two apart.
+	PackageName    string `json:"package_name,omitempty"`
+	PackageVersion string `json:"package_version,omitempty"`
+	SHA256         string `json:"sha256"`
+	SizeBytes      int64  `json:"size_bytes"`
 }
 
 type ClientInfo struct {
@@ -291,8 +295,11 @@ type Result struct {
 	ArtifactProtocol string           `json:"artifact_protocol,omitempty"`
 	PublishApproval  *PublishApproval `json:"publish_approval,omitempty"`
 	PublishSessionID string           `json:"publish_session_id"`
-	Resumed          bool             `json:"resumed,omitempty"`
-	State            string           `json:"state"`
+	// PublishSessions is set when the command needed more than one; the ID above
+	// is then the last one started.
+	PublishSessions []SessionResult `json:"publish_sessions,omitempty"`
+	Resumed         bool            `json:"resumed,omitempty"`
+	State           string          `json:"state"`
 }
 
 type ArtifactResult struct {
@@ -354,13 +361,25 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	if len(paths) == 0 {
 		return Result{}, ResolvedConfig{}, fmt.Errorf("maze publish requires at least one path")
 	}
-	facts, err := fileFacts(paths)
-	if err != nil {
-		return Result{}, ResolvedConfig{}, err
-	}
 	reporter := stderr
 	if reporter == nil {
 		reporter = io.Discard
+	}
+	nugetPackages, err := selectNuGetPackages(paths, reporter)
+	if err != nil {
+		return Result{}, ResolvedConfig{}, err
+	}
+	var facts []ArtifactFact
+	if len(nugetPackages) > 0 {
+		if len(nugetPackages) > 1 && publishHints(resolved) != nil {
+			return Result{}, ResolvedConfig{}, fmt.Errorf("--package and --version describe one package, and the command names %d", len(nugetPackages))
+		}
+		facts, err = nugetFacts(nugetPackages)
+	} else {
+		facts, err = fileFacts(paths)
+	}
+	if err != nil {
+		return Result{}, ResolvedConfig{}, err
 	}
 	progress := &lockedWriter{writer: reporter}
 	pace := newPacer(deps, progress)
@@ -378,7 +397,43 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	if uploader == nil {
 		uploader = NewS3MultipartUploader()
 	}
+	run := sessionRun{client: client, deps: deps, pace: pace, progress: progress, reporter: reporter, resolved: resolved, uploader: uploader}
+	var result Result
+	if len(nugetPackages) > 0 {
+		result, err = publishNuGetPackages(ctx, run, nugetPackages, facts)
+	} else {
+		result, err = run.publish(ctx, client, paths, facts)
+	}
+	if err != nil && len(result.Artifacts) == 0 {
+		return result, ResolvedConfig{}, err
+	}
+	return result, resolved, err
+}
 
+// sessionRun is what every Publish Session of one command shares.
+type sessionRun struct {
+	client   Client
+	deps     Dependencies
+	pace     pacer
+	progress io.Writer
+	reporter io.Writer
+	resolved ResolvedConfig
+	uploader Uploader
+}
+
+// tokenStillValid looks a saved profile up again, because its Token can expire
+// while earlier packages are sent. No other source states an expiry.
+func (r sessionRun) tokenStillValid() error {
+	if r.resolved.TokenFile != "" || r.resolved.StdinToken {
+		return nil
+	}
+	_, err := acquireToken(r.resolved.Config, r.deps)
+	return err
+}
+
+// publish sends facts, read from paths, in one Publish Session.
+func (r sessionRun) publish(ctx context.Context, client Client, paths []string, facts []ArtifactFact) (Result, error) {
+	deps, reporter, resolved := r.deps, r.reporter, r.resolved
 	request := CreatePublishSessionRequest{
 		Artifacts: facts,
 		Client: ClientInfo{
@@ -395,26 +450,26 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	}
 	requestID, resumeKey, err := resolvePublicationRequestIdentity(resolved, request, deps)
 	if err != nil {
-		return Result{}, ResolvedConfig{}, err
+		return Result{}, err
 	}
 	request.PublicationRequestID = requestID
 	session, err := client.CreateSession(ctx, resolved.Feed, resolved.Token, request)
 	if err != nil {
-		return Result{}, ResolvedConfig{}, err
+		return Result{}, err
 	}
 	if err := validatePlan(session, resolved, facts); err != nil {
-		return Result{}, ResolvedConfig{}, err
+		return Result{}, err
 	}
 	if err := updatePublicationResumeExpiry(deps.ResumeStore, resumeKey, requestID, session.PublishSession.ExpiresAt, dependencyNow(deps)); err != nil {
-		return Result{}, ResolvedConfig{}, err
+		return Result{}, err
 	}
 	for _, artifact := range session.Plan.Artifacts {
 		if _, err := fmt.Fprintf(reporter, "Uploading %s\n", servertext.Line(artifact.Artifact.Filename)); err != nil {
-			return Result{}, ResolvedConfig{}, err
+			return Result{}, err
 		}
 	}
-	if err := transferPlannedArtifacts(ctx, client, uploader, resolved.Token, session, paths, progress); err != nil {
-		return Result{}, ResolvedConfig{}, err
+	if err := transferPlannedArtifacts(ctx, client, r.uploader, resolved.Token, session, paths, r.progress); err != nil {
+		return Result{}, err
 	}
 
 	status := PublishSessionStatusResponse{
@@ -425,11 +480,11 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	status.PublishSession.State = session.PublishSession.State
 	if resolved.Wait {
 		if _, err := fmt.Fprintln(reporter, "Waiting for PackageMaze publish status"); err != nil {
-			return Result{}, ResolvedConfig{}, err
+			return Result{}, err
 		}
-		status, err = waitForStatus(ctx, client, resolved.Token, session.Plan.Wait, pace)
+		status, err = waitForStatus(ctx, client, resolved.Token, session.Plan.Wait, r.pace)
 		if err != nil {
-			return Result{}, ResolvedConfig{}, err
+			return Result{}, err
 		}
 	} else {
 		statusURL := session.Plan.Wait.URL
@@ -442,13 +497,13 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	result := resultFromStatus(status, session)
 	if result.State == "ready" || result.State == "error" {
 		if err := clearPublicationResume(deps.ResumeStore, resumeKey, requestID); err != nil {
-			return result, resolved, err
+			return result, err
 		}
 	}
 	if result.State == "error" {
-		return result, resolved, publishStatusError(status)
+		return result, publishStatusError(status)
 	}
-	return result, resolved, reportPublishApproval(result, reporter)
+	return result, reportPublishApproval(result, reporter)
 }
 
 // reportPublishApproval says which versions publish approval holds. A version
@@ -726,13 +781,18 @@ func Write(result Result, format Format, writer io.Writer) error {
 	}
 	switch format {
 	case "", FormatText:
-		resumed := ""
-		if result.Resumed {
-			resumed = " resumed"
+		sessions := result.PublishSessions
+		if len(sessions) == 0 {
+			sessions = []SessionResult{{PublishSessionID: result.PublishSessionID, Resumed: result.Resumed, State: result.State}}
 		}
-		_, err := fmt.Fprintf(writer, "Publish Session %s %s%s\n", servertext.Line(result.PublishSessionID), servertext.Line(result.State), resumed)
-		if err != nil {
-			return err
+		for _, session := range sessions {
+			resumed := ""
+			if session.Resumed {
+				resumed = " resumed"
+			}
+			if _, err := fmt.Fprintf(writer, "Publish Session %s %s%s\n", servertext.Line(session.PublishSessionID), servertext.Line(session.State), resumed); err != nil {
+				return err
+			}
 		}
 		for _, artifact := range result.Artifacts {
 			packageLabel := servertext.Line(artifact.PackageName)
@@ -790,6 +850,9 @@ func fileFacts(paths []string) ([]ArtifactFact, error) {
 }
 
 func contentTypeForPath(path string) string {
+	if hasExtension(path, nugetPackageExtension) {
+		return "application/octet-stream"
+	}
 	if contentType := mime.TypeByExtension(filepath.Ext(path)); strings.TrimSpace(contentType) != "" {
 		return contentType
 	}
