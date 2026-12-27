@@ -86,15 +86,18 @@ func Settings(repository string) string {
 }
 
 // tlsPins hold Maven's check of the server's certificate on. Without them
-// MAVEN_OPTS or a file under .mvn could turn it off. Maven 3 and 4 have
-// different names for the switch, each also with a repository id at the end,
+// MAVEN_OPTS or a file under .mvn could turn it off. Each version has its own
+// name for the switch, and each also takes it with a repository ID at the end,
 // which wins over the plain name. The transport is pinned because Maven 4's
 // wagon transport reads its own switch from MAVEN_OPTS all the same.
 var tlsPins = []string{
+	// Maven 3.9 reads these two.
 	"-Daether.connector.https.securityMode=default",
 	"-Daether.connector.https.securityMode." + repositoryID + "=default",
+	// Maven 4 reads these two.
 	"-Daether.transport.https.securityMode=default",
 	"-Daether.transport.https.securityMode." + repositoryID + "=default",
+	// The wagon transport reads this one in both.
 	"-Dmaven.wagon.http.ssl.insecure=false",
 	"-Dmaven.resolver.transport=auto",
 }

@@ -550,7 +550,9 @@ with `-DaltDeploymentRepository=packagemaze::https://pkg.packagemaze.com/<organi
 and `--purpose publish`. A repository with another ID gets no credential.
 
 `maze` refuses a command, and a `MAVEN_ARGS`, that turns off Maven's certificate
-check, such as `-Dmaven.wagon.http.ssl.insecure=true`. Maven before 3.9 does not
+check, such as `-Dmaven.wagon.http.ssl.insecure=true`. In Maven 4 the check can
+still be turned off by choosing the `wagon` transport on the command line and
+setting that option in `MAVEN_OPTS` or `.mvn/jvm.config`. Maven before 3.9 does not
 read `MAVEN_ARGS` and would use Maven Central. `maze` refuses to run it when it
 can tell the version of the `mvn` or `mvnw` it is given; when another program
 starts Maven, check the version yourself. `mvnw` downloads Maven itself from the
@@ -597,9 +599,12 @@ removed, never a value.
 `maze` exits with the command's exit status. It removes the directory when the
 command ends, fails, or stops on a signal: `SIGINT`, `SIGTERM`, and `SIGHUP`
 are passed to the command, and a command a signal stopped exits with 128 plus
-the signal number. A `SIGKILL` leaves the directory behind, with a Token in it
-only for a Maven Feed. A Feed of any other Artifact Protocol, a `--format`, or a missing command
-fails before anything runs. Bun, Poetry, PDM, and PyPI publishing tools are
+the signal number. A `SIGKILL` leaves the directory behind, named
+`maze-exec-` and a number, in the system's temporary directory. For a Maven Feed
+it then still holds the Token, in `coursier/credentials.properties` and
+`sbt/credentials`, which only you can read: delete it. A Feed of any other
+Artifact Protocol, a `--format`, or a missing command fails before anything
+runs. Bun, Poetry, PDM, and PyPI publishing tools are
 not configured.
 
 ## Docker BuildKit Secret Bundle

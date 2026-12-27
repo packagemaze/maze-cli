@@ -136,7 +136,7 @@ func quoteForScript(path string, windows bool) (string, error) {
 	if windows {
 		return `"` + path + `"`, nil
 	}
-	return "", errors.New("Maven and sbt cannot read a file at " + path + " because the path has a space or a wildcard; set TMPDIR to a directory without one")
+	return "", errors.New("Maven and sbt cannot read a file at " + path + " because the path has a space or a wildcard; the temporary directory comes from TMPDIR, so set that to a directory without one")
 }
 
 // fileURL is how Coursier tells a file from a credential on every system.
