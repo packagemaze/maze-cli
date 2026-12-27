@@ -553,8 +553,9 @@ renewal remains future work.
 
 While it waits for PackageMaze status, `maze` keeps checking after a network
 failure, an unreadable answer, or HTTP 408, 429 or 5xx, and waits longer when a
-429 or 503 carries `Retry-After`. A refused certificate or any other 4xx ends the
-wait. If status checks are still failing when the wait times out, the error says
+429 or 503 carries `Retry-After`. It prints one line on stderr when checks start
+to fail, and again only if they fail after one that worked. A refused certificate
+or any other 4xx ends the wait. If status checks are still failing when the wait times out, the error says
 that the publish result is unknown: PackageMaze may still finish it.
 
 On a Feed with publish approval on, a publish holds its new versions until an

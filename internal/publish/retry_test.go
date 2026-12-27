@@ -270,6 +270,44 @@ func TestWaitForStatusRecoversFromAFailedCheck(t *testing.T) {
 	}
 }
 
+func TestWaitForStatusReportsEachOutageOnce(t *testing.T) {
+	works := answer{status: http.StatusOK, body: processingBody}
+	ready := answer{status: http.StatusOK, body: readyBody}
+	badGateway := answer{status: http.StatusBadGateway, body: "sent " + retryToken}
+	dropped := answer{err: errors.New("connection reset, sent " + retryToken)}
+	unreadable := answer{status: http.StatusOK, body: `{"schema_version":`}
+	line := func(kind string) string {
+		return "PackageMaze status check failed (" + kind + "); maze keeps checking until the wait timeout\n"
+	}
+	for _, test := range []struct {
+		name    string
+		answers []answer
+		want    string
+	}{
+		{"nothing fails", []answer{works, works, ready}, ""},
+		{"the first check fails", []answer{badGateway, ready}, line("HTTP 502")},
+		{"several failures in a row", []answer{works, badGateway, dropped, unreadable, ready}, line("HTTP 502")},
+		{"a second outage after a recovery", []answer{dropped, dropped, works, unreadable, unreadable, ready}, line("network failure") + line("unreadable answer")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := &scriptedPackageMaze{answers: test.answers}
+			if _, err := server.wait(context.Background(), 600); err != nil {
+				t.Fatalf("waitForStatus returned error: %v", err)
+			}
+			if got := server.stderr.String(); got != test.want {
+				t.Fatalf("stderr = %q, want %q", got, test.want)
+			}
+		})
+	}
+
+	t.Run("a final failure", func(t *testing.T) {
+		server := &scriptedPackageMaze{answers: []answer{{status: http.StatusUnauthorized}}}
+		if _, err := server.wait(context.Background(), 600); err == nil || server.stderr.Len() != 0 {
+			t.Fatalf("err = %v, stderr = %q, want no promise to keep checking", err, server.stderr.String())
+		}
+	})
+}
+
 func TestWaitForStatusStopsAtOnceOnAFinalFailure(t *testing.T) {
 	refused := &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
 	for _, test := range []struct {

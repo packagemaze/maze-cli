@@ -81,6 +81,20 @@ func requestedDelay(err error, now time.Time) time.Duration {
 	return delay
 }
 
+// failureKind names a failure in fixed words, so it can carry neither a Token
+// nor text from the server.
+func failureKind(err error) string {
+	var status *StatusError
+	if errors.As(err, &status) {
+		return fmt.Sprintf("HTTP %d", status.StatusCode)
+	}
+	var malformed *MalformedResponseError
+	if errors.As(err, &malformed) {
+		return "unreadable answer"
+	}
+	return "network failure"
+}
+
 func sleepContext(ctx context.Context, wait time.Duration) error {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()

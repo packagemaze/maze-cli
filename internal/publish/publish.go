@@ -822,6 +822,7 @@ func waitForStatus(ctx context.Context, client Client, token string, wait WaitIn
 	interval := boundedSeconds(wait.IntervalSeconds, 2*time.Second, maxWaitInterval)
 	timeout := boundedSeconds(wait.TimeoutSeconds, maxWaitTimeout, maxWaitTimeout)
 	deadline := pace.now().Add(timeout)
+	failing := false
 	for {
 		status, err := client.GetStatus(ctx, token, wait.URL)
 		waitDuration := interval
@@ -846,6 +847,10 @@ func waitForStatus(ctx context.Context, client Client, token string, wait WaitIn
 			}
 			return status, fmt.Errorf("PackageMaze publish did not reach ready before the wait timeout")
 		}
+		if err != nil && !failing {
+			_, _ = fmt.Fprintf(pace.stderr, "PackageMaze status check failed (%s); maze keeps checking until the wait timeout\n", failureKind(err))
+		}
+		failing = err != nil
 		if err := pace.sleep(ctx, min(waitDuration, remaining)); err != nil {
 			return status, err
 		}
