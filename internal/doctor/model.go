@@ -23,6 +23,7 @@ const (
 	ProtocolPyPI    ArtifactProtocol = "pypi"
 	ProtocolHex     ArtifactProtocol = "hex"
 	ProtocolNuGet   ArtifactProtocol = "nuget"
+	ProtocolMaven   ArtifactProtocol = "maven"
 	ProtocolUnknown ArtifactProtocol = ""
 )
 
@@ -147,9 +148,9 @@ type Report struct {
 	NextStep      string        `json:"next_step"`
 	Docs          []string      `json:"docs"`
 
-	// hex says Hex files or settings were read, and nuget a NuGet.Config.
-	hex   bool
-	nuget bool
+	// projectRead says files of a client were read that can have findings even
+	// when no Feed is in effect.
+	projectRead bool
 }
 
 func (r Report) Failed() bool {

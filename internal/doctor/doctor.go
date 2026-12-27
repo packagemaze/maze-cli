@@ -172,8 +172,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 		Checks:        checks,
 		NotChecked:    notChecked,
 		Docs:          []string{DocsFixAFailingInstall, DocsAgentQuickstart},
-		hex:           scan.hex,
-		nuget:         scan.nuget,
+		projectRead:   scan.hex || scan.nuget || scan.maven || scan.gradle,
 	}
 	if len(feeds) == 0 && report.Status != StatusFail {
 		report.Status = StatusNotSetUp
@@ -239,6 +238,8 @@ func scanProject(project *project, domain packageClientDomain, env ci.LookupEnv)
 	scan.merge(readEnvironment(env, domain))
 	scan.merge(scanHex(project, domain, env))
 	scan.merge(scanNuGet(project, domain))
+	scan.merge(scanMaven(project, domain, env))
+	scan.merge(scanGradle(project, domain))
 	settleSetupMazeProtocols(scan.declarations)
 	return scan
 }
@@ -282,7 +283,7 @@ func crossChecks(feeds []FeedReport, scan *projectScan) []Check {
 	for _, feed := range feeds {
 		byProtocol[feed.Protocol] = append(byProtocol[feed.Protocol], feed)
 	}
-	for _, protocol := range []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolHex, ProtocolNuGet} {
+	for _, protocol := range []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolHex, ProtocolNuGet, ProtocolMaven} {
 		group := byProtocol[protocol]
 		if len(group) < 2 {
 			continue
@@ -338,6 +339,15 @@ func protocolConflictChecks(declarations []Declaration) []Check {
 	var checks []Check
 	for _, slug := range sortedKeys(sources) {
 		byProtocol := sources[slug]
+		if maven, others := byProtocol[ProtocolMaven], slices.Concat(byProtocol[ProtocolNpm], byProtocol[ProtocolPyPI], byProtocol[ProtocolHex], byProtocol[ProtocolNuGet]); len(maven) > 0 && len(others) > 0 {
+			checks = append(checks, Check{
+				Code:        "feed_protocol_conflict",
+				Status:      StatusWarning,
+				Summary:     fmt.Sprintf("Maven and Gradle (%s) and clients of another Artifact Protocol (%s) both point at Feed %s, but a Feed serves one Artifact Protocol.", strings.Join(maven, ", "), strings.Join(others, ", "), slug),
+				Remediation: "Give each Artifact Protocol its own Feed and point each client at the matching one.",
+				Feed:        slug,
+			})
+		}
 		if nuget, others := byProtocol[ProtocolNuGet], slices.Concat(byProtocol[ProtocolNpm], byProtocol[ProtocolPyPI], byProtocol[ProtocolHex]); len(nuget) > 0 && len(others) > 0 {
 			checks = append(checks, Check{
 				Code:        "feed_protocol_conflict",
@@ -432,6 +442,10 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 			outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; at most %d Feeds are probed per run. Pass --feed to choose.", feed.Slug(), maxProbedFeeds)}
 			continue
 		}
+		if feed.Protocol == ProtocolMaven {
+			outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; maze doctor cannot test a Token against a Maven Feed yet.", feed.Slug())}
+			continue
+		}
 		source, ok := tokens[feed.Organization]
 		if !ok {
 			if other, mismatched := otherDomain[feed.Organization]; mismatched {
@@ -513,7 +527,7 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 
 func standardNotChecked() []NotChecked {
 	return []NotChecked{
-		{Check: "user_level_client_config", Reason: "User-level client configuration (~/.npmrc, pip and uv credentials, Poetry's auth store, the user's NuGet.Config) was not read; credentials belong there, not in the repository."},
+		{Check: "user_level_client_config", Reason: "User-level client configuration (~/.npmrc, pip and uv credentials, Poetry's auth store, the user's NuGet.Config, ~/.m2/settings.xml, ~/.gradle/gradle.properties) was not read; credentials belong there, not in the repository."},
 		{Check: "package_version_policy", Reason: "Whether a specific Package Version is held by the Minimum Age Policy, blocked by a rule, or delisted was not checked; the install error names the package, and " + DocsFixAFailingInstall + " maps it to the fix."},
 	}
 }

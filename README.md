@@ -789,6 +789,7 @@ parents up to the repository root: `.npmrc`, `.yarnrc.yml`, `bunfig.toml`,
 `pnpm-workspace.yaml`, `package.json` (`publishConfig`), `requirements*.txt`,
 `pip.conf`, `pyproject.toml` (uv, Poetry, PDM), `uv.toml`, `Pipfile`,
 `mix.exs`, `mix.lock`, `rebar.config`, `NuGet.Config` and MSBuild project files,
+`pom.xml`, `settings.xml`, `.mvn`, Gradle build scripts, `gradle.properties`,
 and `.github/workflows/*.yml` steps that use
 `packagemaze/setup-maze` or Hex settings. It also reads index variables such
 as `PIP_INDEX_URL` and `NPM_CONFIG_REGISTRY`, and in a Hex project the `HEX_`
@@ -894,6 +895,32 @@ the report lists computed ones under `not_checked`.
 A NuGet Feed's service index also answers a Token that can only publish, so
 `read_token_ready` for a NuGet Feed does not prove Read access.
 
+### Maven and Gradle projects
+
+`maze doctor` reads the `pom.xml` files of the directory, its parents, and its
+modules, a committed `settings.xml` or `.mvn/settings.xml` or the one that
+`.mvn/maven.config` names, and the arguments in `.mvn`, `MAVEN_OPTS`, and
+`MAVEN_ARGS`. For Gradle it reads the settings and build scripts of the
+directory, its parents, and the projects it includes, and `gradle.properties`.
+It checks:
+
+- the repository address: the Feed Base URL, with or without the slash at the
+  end, over `https`;
+- where else packages can come from: other repositories, `mavenCentral()` and
+  its like, and Maven Central itself. Maven adds Central to every build and uses
+  it when the Feed does not serve a package, unless a mirror covers it or the
+  Feed's repository has the ID `central`;
+- secrets in `settings.xml`, build scripts, and `gradle.properties`. A reference
+  such as `${env.MAZE_TOKEN}` is correct and is not reported;
+- switches that turn off the certificate check, and Gradle's
+  `allowInsecureProtocol`, reported as `insecure_connection_allowed`. Maven 3.9
+  ignores `maven.wagon.http.ssl.insecure` unless the wagon transport is on, and
+  has `aether.connector.https.securityMode` instead.
+
+Build scripts are programs and are never run: only literal addresses are read,
+and the report lists computed ones under `not_checked`. The Token is not tested
+against a Maven Feed yet.
+
 Security notes specific to `maze doctor`:
 
 - It never writes a file and never prints a Token value. URLs are printed
@@ -904,7 +931,7 @@ Security notes specific to `maze doctor`:
   requested.
 - It does not read user-level client configuration (`~/.npmrc`, pip or uv
   credentials, Poetry's auth store, `~/.hex/hex.config`, the user's
-  `NuGet.Config`); the report lists that
+  `NuGet.Config`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`); the report lists that
   under `not_checked`.
 
 ## GitHub Actions

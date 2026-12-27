@@ -85,6 +85,19 @@ func (d packageClientDomain) declaration(source string, client string, protocol 
 	return declaration, rest
 }
 
+// declarationOfAnyScheme also recognizes a Feed address with plain http. It is
+// still the person's intent, so it is reported rather than taken for another
+// host; plain says so.
+func (d packageClientDomain) declarationOfAnyScheme(source string, client string, protocol ArtifactProtocol, setting string, rawURL string) (declaration Declaration, rest string, plain bool) {
+	declaration, rest = d.declaration(source, client, protocol, setting, rawURL)
+	if declaration.Feed == nil && d.scheme == "https" && len(rawURL) > 7 && strings.EqualFold(rawURL[:7], "http://") {
+		if feed, _, ok := d.feedFromURL("https://" + rawURL[7:]); ok {
+			declaration.Feed, plain = &feed, true
+		}
+	}
+	return declaration, rest, plain
+}
+
 func urlHost(raw string) string {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" {

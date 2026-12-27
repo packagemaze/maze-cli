@@ -103,7 +103,21 @@ func workflowJobProtocol(steps []any) ArtifactProtocol {
 	if !workflowJobRunsHex(steps) && workflowJobRunsNuGet(steps) {
 		return ProtocolNuGet
 	}
+	if !workflowJobRunsHex(steps) && workflowJobRunsMaven(steps) {
+		return ProtocolMaven
+	}
 	return ProtocolUnknown
+}
+
+func workflowJobRunsMaven(steps []any) bool {
+	for _, stepValue := range steps {
+		step := asMap(stepValue)
+		text := strings.ToLower(asString(step["uses"]) + "\n" + asString(step["run"]))
+		if strings.Contains(text, "setup-java") || strings.Contains(text, "setup-gradle") || strings.Contains(text, "mvn") || strings.Contains(text, "gradle") {
+			return true
+		}
+	}
+	return false
 }
 
 func workflowJobRunsNuGet(steps []any) bool {

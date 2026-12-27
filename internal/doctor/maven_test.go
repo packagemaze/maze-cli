@@ -1,0 +1,198 @@
+package doctor
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const (
+	mavenFeedURL    = "https://pkg.packagemaze.com/acme/jars/"
+	bypassWarning   = "registry_route_bypasses_packagemaze:warning"
+	insecureWarning = "insecure_connection_allowed:warning"
+	insecureFailure = "insecure_connection_allowed:fail"
+	wrongURL        = "client_config_wrong_registry:fail"
+	literalToken    = "client_config_contains_literal_token:fail"
+	credential      = "client_config_contains_credentials:warning"
+)
+
+func mavenRepositoryXML(item string, id string, url string) string {
+	return "<" + item + "><id>" + id + "</id><url>" + url + "</url></" + item + ">"
+}
+
+func pomWith(content string) string {
+	return `<?xml version="1.0"?><project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>` + content + `</project>`
+}
+
+func settingsWith(content string) string {
+	return `<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">` + content + `</settings>`
+}
+
+func feedMirror(mirrorOf string) string {
+	return `<mirrors><mirror><id>packagemaze</id><mirrorOf>` + mirrorOf + `</mirrorOf><url>` + mavenFeedURL + `</url></mirror></mirrors>`
+}
+
+func offlineReport(t *testing.T, files map[string]string, env map[string]string) Report {
+	t.Helper()
+	variables := map[string]string{"MAZE_TOKEN": "pm_live_secret"}
+	for name, value := range env {
+		variables[name] = value
+	}
+	return runDoctor(t, Config{Dir: writeFixture(t, files), Offline: true}, variables, &fakeProber{})
+}
+
+type jvmFinding struct {
+	name    string
+	files   map[string]string
+	env     map[string]string
+	want    []string
+	summary string
+}
+
+func runJVMFindings(t *testing.T, tests []jvmFinding) {
+	t.Helper()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			report := offlineReport(t, test.files, test.env)
+			got := problemCodes(report)
+			slices.Sort(got)
+			slices.Sort(test.want)
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("problems = %v, want %v\n%#v", got, test.want, report.Checks)
+			}
+			if test.summary != "" && !slices.ContainsFunc(report.Checks, func(item Check) bool { return strings.Contains(item.Summary, test.summary) }) {
+				t.Fatalf("no summary contains %q: %#v", test.summary, report.Checks)
+			}
+			if len(report.Feeds) != 1 || report.Feeds[0].Slug() != "acme/jars" || report.Feeds[0].Protocol != ProtocolMaven {
+				t.Fatalf("Feeds = %#v", report.Feeds)
+			}
+			var rendered bytes.Buffer
+			if err := Write(report, FormatMarkdown, &rendered); err != nil || strings.Contains(rendered.String(), "pm_abc") || strings.Contains(rendered.String(), "hunter2") {
+				t.Fatalf("err = %v, report = %s", err, rendered.String())
+			}
+		})
+	}
+}
+
+func TestMavenFindings(t *testing.T) {
+	asCentral := "<repositories>" + mavenRepositoryXML("repository", "central", mavenFeedURL) + "</repositories>"
+	pluginsAsCentral := "<pluginRepositories>" + mavenRepositoryXML("pluginRepository", "central", mavenFeedURL) + "</pluginRepositories>"
+	complete := pomWith(asCentral + pluginsAsCentral)
+	runJVMFindings(t, []jvmFinding{
+		{"Feed in place of Central", map[string]string{"pom.xml": complete}, nil, nil, "pom.xml points Maven at Feed acme/jars."},
+		{"without the last slash", map[string]string{"pom.xml": strings.ReplaceAll(complete, "/jars/", "/jars")}, nil, nil, ""},
+		{"mirror of everything", map[string]string{"pom.xml": pomWith("<repositories>" + mavenRepositoryXML("repository", "other", "https://repo.example/maven") + "</repositories>"), ".mvn/settings.xml": settingsWith(feedMirror("*"))}, nil, nil, ".mvn/settings.xml points Maven"},
+		{"Feed next to Central", map[string]string{"pom.xml": pomWith("<repositories>" + mavenRepositoryXML("repository", "feed", mavenFeedURL) + "</repositories>")}, nil, []string{bypassWarning}, "Maven still takes packages and plugins from Maven Central when the Feed does not serve them"},
+		{"plugins from Central", map[string]string{"pom.xml": pomWith(asCentral)}, nil, []string{bypassWarning}, "Maven still takes plugins from Maven Central"},
+		{"another repository", map[string]string{"pom.xml": pomWith("<repositories>" + mavenRepositoryXML("repository", "central", mavenFeedURL) + mavenRepositoryXML("repository", "spring", "https://repo.spring.io/release") + "</repositories>" + pluginsAsCentral)}, nil, []string{bypassWarning}, "pom.xml takes repositories.spring from repo.spring.io, outside Feed acme/jars."},
+		{"repository of a profile", map[string]string{"pom.xml": pomWith(asCentral + pluginsAsCentral + "<profiles><profile><repositories>" + mavenRepositoryXML("repository", "extra", "https://repo.example/m2") + "</repositories></profile></profiles>")}, nil, []string{bypassWarning}, "repositories.extra from repo.example"},
+		{"repository of a module", map[string]string{"pom.xml": pomWith(asCentral + pluginsAsCentral + "<modules><module>lib</module><module>../outside</module></modules>"), "lib/pom.xml": pomWith("<modules><module>deep</module></modules>"), "lib/deep/pom.xml": pomWith("<repositories>" + mavenRepositoryXML("repository", "extra", "https://repo.example/m2") + "</repositories>")}, nil, []string{bypassWarning}, "lib/deep/pom.xml takes repositories.extra"},
+		{"mirror with an exception", map[string]string{"pom.xml": pomWith("<repositories>" + mavenRepositoryXML("repository", "spring", "https://repo.spring.io/release") + "</repositories>"), "settings.xml": settingsWith(feedMirror("*,!spring"))}, nil, []string{bypassWarning}, "repositories.spring from repo.spring.io"},
+		{"mirror of Central only", map[string]string{"pom.xml": pomWith(""), "settings.xml": settingsWith(feedMirror("central"))}, nil, nil, ""},
+		{"settings named in maven.config", map[string]string{"pom.xml": pomWith(""), ".mvn/maven.config": "--settings\nci/maven.xml\n-B", "ci/maven.xml": settingsWith(feedMirror("*"))}, nil, nil, "ci/maven.xml points Maven"},
+		{"publish target only", map[string]string{"pom.xml": pomWith(asCentral + pluginsAsCentral + "<distributionManagement><repository><id>feed</id><url>" + mavenFeedURL + "</url></repository><snapshotRepository><id>s</id><url>https://repo.example/snapshots</url></snapshotRepository></distributionManagement>")}, nil, nil, ""},
+		{"address from a property", map[string]string{"pom.xml": pomWith("<properties><feed>acme/jars</feed></properties>" + strings.ReplaceAll(asCentral+pluginsAsCentral, "acme/jars", "${feed}"))}, nil, nil, "points Maven at Feed acme/jars"},
+		{"path under the Feed", map[string]string{"pom.xml": strings.ReplaceAll(complete, "/jars/", "/jars/maven2/")}, nil, []string{wrongURL, wrongURL}, "a Maven repository is the Feed Base URL itself"},
+		{"plain http", map[string]string{"pom.xml": strings.ReplaceAll(complete, "https:", "http:")}, nil, []string{wrongURL, wrongURL}, "over https only"},
+		{"Token in settings", map[string]string{"settings.xml": settingsWith(feedMirror("*") + "<servers><server><id>packagemaze</id><username>__token__</username><password>pm_abc123</password></server></servers>")}, nil, []string{literalToken}, "servers.packagemaze.password"},
+		{"password in settings", map[string]string{"settings.xml": settingsWith(feedMirror("*") + "<servers><server><id>nexus</id><password>hunter2</password></server></servers>")}, nil, []string{credential}, "servers.nexus.password"},
+		{"encrypted password in settings", map[string]string{"settings.xml": settingsWith(feedMirror("*") + "<servers><server><id>nexus</id><password>{COQLCE6DU6GtcS5P=}</password></server></servers>")}, nil, []string{credential}, ""},
+		{"password from the environment", map[string]string{"settings.xml": settingsWith(feedMirror("*") + "<servers><server><id>packagemaze</id><password>${env.MAZE_TOKEN}</password></server></servers>")}, nil, nil, ""},
+		{"certificate check off", map[string]string{"pom.xml": complete, ".mvn/maven.config": "-Daether.connector.https.securityMode=insecure"}, nil, []string{insecureFailure}, ".mvn/maven.config sets aether.connector.https.securityMode to insecure"},
+		{"certificate check off in older Maven", map[string]string{"pom.xml": complete, ".mvn/jvm.config": "-Xmx1g -Dmaven.wagon.http.ssl.insecure=true"}, nil, []string{insecureWarning}, ".mvn/jvm.config sets maven.wagon.http.ssl.insecure, so Maven before 3.9"},
+		{"certificate check off in the environment", map[string]string{"pom.xml": complete}, map[string]string{"MAVEN_OPTS": "-Dmaven.wagon.http.ssl.insecure=false -Dmaven.wagon.http.ssl.allowall"}, []string{insecureWarning}, "env:MAVEN_OPTS sets maven.wagon.http.ssl.allowall"},
+	})
+}
+
+func TestGradleFindings(t *testing.T) {
+	kotlin := func(repositories string) string {
+		return "dependencyResolutionManagement {\n    repositories {\n" + repositories + "\n    }\n}\n"
+	}
+	feed := "maven { url = uri(\"" + mavenFeedURL + "\") }"
+	runJVMFindings(t, []jvmFinding{
+		{"Feed only", map[string]string{"settings.gradle.kts": kotlin(feed)}, nil, nil, "settings.gradle.kts points Gradle at Feed acme/jars."},
+		{"Kotlin shorthand", map[string]string{"settings.gradle.kts": kotlin("maven(\"" + mavenFeedURL + "\") {\n credentials { username = \"__token__\"; password = System.getenv(\"MAZE_TOKEN\") }\n}")}, nil, nil, ""},
+		{"Groovy", map[string]string{"build.gradle": "repositories {\n  maven {\n    url '" + mavenFeedURL + "'\n    credentials {\n      username '__token__'\n      password System.getenv('MAZE_TOKEN')\n    }\n  }\n}"}, nil, nil, ""},
+		{"Central beside the Feed", map[string]string{"settings.gradle.kts": kotlin(feed + "\nmavenCentral()\nmavenLocal()")}, nil, []string{bypassWarning}, "settings.gradle.kts takes mavenCentral() from Maven Central, outside Feed acme/jars."},
+		{"Central in comments and strings", map[string]string{"settings.gradle.kts": "// repositories { mavenCentral() }\n/* google() */\n" + kotlin(feed+"\n// mavenCentral()\nval x = \"google()\"")}, nil, nil, ""},
+		{"plugins and buildscript", map[string]string{"settings.gradle.kts": "pluginManagement { repositories { gradlePluginPortal() } }\n" + kotlin(feed), "build.gradle.kts": "buildscript { repositories { google { content { includeGroup(\"a\") } } ; google() } }"}, nil, []string{bypassWarning, bypassWarning}, "gradlePluginPortal() from the Gradle Plugin Portal"},
+		{"another repository in a project", map[string]string{"settings.gradle.kts": "include(\"lib\", \":app:web\")\n" + kotlin(feed), "app/web/build.gradle.kts": "repositories { maven(url = \"https://user:hunter2@repo.example/m2\") }"}, nil, []string{credential, bypassWarning}, "app/web/build.gradle.kts takes repositories.maven from repo.example"},
+		{"publishing elsewhere", map[string]string{"build.gradle.kts": "repositories { " + feed + " }\npublishing {\n publications { create<MavenPublication>(\"m\") { pom { url = \"https://acme.example\" ; scm { url.set(\"https://git.example\") } } } }\n repositories { maven { url = uri(\"https://repo.example/releases\") } }\n}"}, nil, nil, ""},
+		{"publishing extension", map[string]string{"build.gradle.kts": "configure<PublishingExtension> { repositories { " + feed + " ; maven { url = uri(\"https://repo.example/releases\") } } }"}, nil, nil, "points Gradle at Feed"},
+		{"path under the Feed", map[string]string{"build.gradle": "repositories { maven { url = '" + mavenFeedURL + "releases' } }"}, nil, []string{wrongURL}, "a Maven repository is the Feed Base URL itself"},
+		{"plain http allowed", map[string]string{"settings.gradle.kts": kotlin("maven {\n url = uri(\"" + strings.Replace(mavenFeedURL, "https", "http", 1) + "\")\n isAllowInsecureProtocol = true\n}")}, nil, []string{wrongURL, insecureWarning}, "sets allowInsecureProtocol in repositories.maven"},
+		{"Token in the script", map[string]string{"build.gradle.kts": "repositories { maven { url = uri(\"" + mavenFeedURL + "\"); credentials { password = \"pm_abc123\" } } }"}, nil, []string{literalToken}, ""},
+		{"password in the script", map[string]string{"build.gradle.kts": "repositories { maven { url = uri(\"" + mavenFeedURL + "\"); credentials { username = \"u\"; password = \"hunter2\" } } }"}, nil, []string{credential}, "credentials.password"},
+		{"password from a property", map[string]string{"build.gradle.kts": "repositories { maven { url = uri(\"" + mavenFeedURL + "\"); credentials { password = \"${property(\"feedPassword\")}\" } } }"}, nil, nil, ""},
+		{"gradle.properties", map[string]string{"build.gradle.kts": "repositories { " + feed + " }", "gradle.properties": "# feedPassword=old\norg.gradle.jvmargs=-Xmx2g\nfeedPassword=hunter2\nfeedUsername=__token__\nciToken=pm_abc123\nemptySecret=\n"}, nil, []string{credential, literalToken}, "gradle.properties commits a credential in feedPassword"},
+	})
+}
+
+func TestJVMRepositoriesWithoutAFeedKeepTheirChoices(t *testing.T) {
+	report := offlineReport(t, map[string]string{
+		"pom.xml":           pomWith("<repositories>" + mavenRepositoryXML("repository", "spring", "https://repo.spring.io/release") + "</repositories>"),
+		".mvn/maven.config": "-Dmaven.wagon.http.ssl.insecure=true",
+		"build.gradle.kts":  "repositories { mavenCentral(); maven { url = uri(\"http://lab.example\"); isAllowInsecureProtocol = true } }",
+	}, map[string]string{"MAVEN_OPTS": "-Daether.connector.https.securityMode=insecure"})
+	if report.Status != StatusNotSetUp || len(problemCodes(report)) != 0 {
+		t.Fatalf("status = %s, problems = %v", report.Status, problemCodes(report))
+	}
+}
+
+func TestComputedJVMSettingsAreReportedAsNotChecked(t *testing.T) {
+	report := offlineReport(t, map[string]string{
+		"pom.xml":          pomWith("<repositories>" + mavenRepositoryXML("repository", "feed", "${env.FEED_URL}") + "</repositories>"),
+		"settings.xml":     "<settings>",
+		"build.gradle.kts": "repositories { maven { url = uri(providers.gradleProperty(\"feedUrl\")) }; maven(\"https://$host/x\") }",
+	}, nil)
+	requireNotChecked(t, report, "maven_dynamic_config", "pom.xml computes the address of repositories.feed")
+	requireNotChecked(t, report, "maven_dynamic_config", "settings.xml could not be read as XML")
+	requireNotChecked(t, report, "gradle_dynamic_config", "build.gradle.kts computes the address of repositories.maven")
+
+	modules := ""
+	for index := range maxMavenModules + 5 {
+		modules += fmt.Sprintf("<module>m%d</module>", index)
+	}
+	requireNotChecked(t, offlineReport(t, map[string]string{"pom.xml": pomWith("<modules>" + modules + "</modules>")}, nil), "file_count", "only the first 64 were read")
+}
+
+func TestSettingsFileOfAnotherToolIsNotMaven(t *testing.T) {
+	for _, content := range []string{"not xml", "<configuration/>"} {
+		report := offlineReport(t, map[string]string{"settings.xml": content}, nil)
+		if report.Status != StatusNotSetUp || slices.ContainsFunc(report.NotChecked, func(note NotChecked) bool { return note.Check == "maven_dynamic_config" }) {
+			t.Fatalf("%q: %#v", content, report)
+		}
+	}
+}
+
+func TestUnfinishedGradleScriptsEndTheScan(t *testing.T) {
+	for _, content := range []string{"repositories {", "}}}", "\"unclosed", "'''", "/* open", "// end", "\\", "repositories { maven { url = \""} {
+		parseGradle(content)
+	}
+}
+
+func TestMavenFeedWithATokenIsNotProbedYet(t *testing.T) {
+	prober := &fakeProber{}
+	report := runDoctor(t, Config{Dir: writeFixture(t, map[string]string{"settings.xml": settingsWith(feedMirror("*"))})}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
+	requireNotChecked(t, report, "live_token_check", "cannot test a Token against a Maven Feed yet")
+	if len(prober.requests) != 0 {
+		t.Fatalf("requests = %#v", prober.requests)
+	}
+}
+
+func TestMissingTokenForAMavenFeedSaysWhereItGoes(t *testing.T) {
+	report := runDoctor(t, Config{Dir: writeFixture(t, map[string]string{"settings.xml": settingsWith(feedMirror("*"))})}, map[string]string{"NPM_TOKEN": "x"}, &fakeProber{})
+	if missing := requireCode(t, report, "token_env_missing", StatusFail); !strings.Contains(missing.Remediation, "${env.MAZE_TOKEN}") {
+		t.Fatalf("remediation = %q", missing.Remediation)
+	}
+}
+
+func TestSetupMazeStepInAMavenJobIsAMavenFeed(t *testing.T) {
+	workflow := strings.NewReplacer("acme/npm", "acme/jars", "actions/setup-node@v6", "actions/setup-java@v5", "npm ci", "mvn -B verify").Replace(healthyWorkflow)
+	report := offlineReport(t, map[string]string{".github/workflows/ci.yml": workflow}, nil)
+	if len(report.Feeds) != 1 || report.Feeds[0].Protocol != ProtocolMaven {
+		t.Fatalf("Feeds = %#v", report.Feeds)
+	}
+}

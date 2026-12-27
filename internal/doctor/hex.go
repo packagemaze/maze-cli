@@ -425,12 +425,12 @@ func uniqueChecks(checks []Check) []Check {
 	return result
 }
 
-// settleSetupMazeProtocols gives a setup-maze step the Hex or NuGet protocol
-// when such a client uses the same Feed, or Hex when only Mix or Rebar3 runs in
+// settleSetupMazeProtocols gives a setup-maze step the Hex, NuGet, or Maven
+// protocol when such a client uses the same Feed, or Hex when only Mix or Rebar3 runs in
 // its job. A Feed an npm or Python client names keeps the protocol it had.
 func settleSetupMazeProtocols(declarations []Declaration) {
 	hex := map[string]bool{}
-	nuget := map[string]bool{}
+	named := map[string]ArtifactProtocol{}
 	other := map[string]bool{}
 	for _, declaration := range declarations {
 		if declaration.Feed == nil || declaration.Client == githubActionsClient {
@@ -439,8 +439,8 @@ func settleSetupMazeProtocols(declarations []Declaration) {
 		switch declaration.Protocol {
 		case ProtocolHex:
 			hex[declaration.Feed.Slug()] = true
-		case ProtocolNuGet:
-			nuget[declaration.Feed.Slug()] = true
+		case ProtocolNuGet, ProtocolMaven:
+			named[declaration.Feed.Slug()] = declaration.Protocol
 		case ProtocolNpm, ProtocolPyPI:
 			other[declaration.Feed.Slug()] = true
 		}
@@ -452,8 +452,8 @@ func settleSetupMazeProtocols(declarations []Declaration) {
 		}
 		if hex[declaration.Feed.Slug()] || (declaration.Protocol == ProtocolUnknown && declaration.hexJob) {
 			declaration.Protocol = ProtocolHex
-		} else if nuget[declaration.Feed.Slug()] {
-			declaration.Protocol = ProtocolNuGet
+		} else if protocol, ok := named[declaration.Feed.Slug()]; ok {
+			declaration.Protocol = protocol
 		}
 	}
 }

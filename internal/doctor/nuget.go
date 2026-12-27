@@ -253,17 +253,9 @@ func (r *reading) nugetSources(p *project, domain packageClientDomain, config *n
 }
 
 // nugetSource records one source address and, when it names a Feed, checks that
-// it is exactly the Feed's service index. A Feed address with plain http is
-// still the person's intent, so it is reported rather than taken for another
-// host.
+// it is exactly the Feed's service index.
 func (r *reading) nugetSource(domain packageClientDomain, file string, setting string, rawURL string) *Feed {
-	declaration, rest := domain.declaration(file, nugetClient, ProtocolNuGet, setting, rawURL)
-	plain := false
-	if declaration.Feed == nil && domain.scheme == "https" && len(rawURL) > 7 && strings.EqualFold(rawURL[:7], "http://") {
-		if feed, _, ok := domain.feedFromURL("https://" + rawURL[7:]); ok {
-			declaration.Feed, plain = &feed, true
-		}
-	}
+	declaration, rest, plain := domain.declarationOfAnyScheme(file, nugetClient, ProtocolNuGet, setting, rawURL)
 	r.declare(declaration)
 	r.add(urlCredentialChecks(declaration.Source, declaration.Setting, rawURL, true)...)
 	if declaration.Feed == nil {

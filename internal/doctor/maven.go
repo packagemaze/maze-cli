@@ -1,0 +1,441 @@
+package doctor
+
+import (
+	"fmt"
+	"io/fs"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/packagemaze/maze-cli/internal/ci"
+	"github.com/packagemaze/maze-cli/internal/servertext"
+	"github.com/packagemaze/maze-cli/internal/xmltree"
+)
+
+const (
+	mavenClient           = "maven"
+	mavenNotReadCheckName = "maven_dynamic_config"
+	mavenCentralID        = "central"
+	mavenCentralURL       = "https://repo.maven.apache.org/maven2/"
+	maxMavenModules       = 64
+)
+
+// mavenSettingsNames are where repositories commit a settings.xml for CI.
+var mavenSettingsNames = []string{"settings.xml", ".mvn/settings.xml"}
+
+var (
+	mavenReference      = regexp.MustCompile(`\$\{[^}]+\}`)
+	mavenArgument       = regexp.MustCompile(`"[^"]*"|'[^']*'|\S+`)
+	mavenWagonTLSSwitch = regexp.MustCompile(`^-D(maven\.wagon\.http\.ssl\.(?:insecure|allowall))(?:=(.*))?$`)
+	mavenResolverTLS    = regexp.MustCompile(`^-D(aether\.connector\.https\.securityMode)=(.*)$`)
+	encryptedPassword   = regexp.MustCompile(`^\{.+\}$`)
+)
+
+type mavenRepository struct {
+	id      string
+	url     string
+	file    string
+	plugins bool
+}
+
+type mavenMirror struct {
+	id       string
+	mirrorOf string
+	url      string
+	file     string
+}
+
+// scanMaven reads the POMs of the directory, its parents, and its modules, the
+// committed settings.xml files, and the arguments Maven takes from .mvn.
+func scanMaven(p *project, domain packageClientDomain, env ci.LookupEnv) reading {
+	var result reading
+	poms := p.mavenPOMs()
+	settings, arguments := p.mavenSettings(poms)
+	if len(poms) == 0 && len(settings) == 0 && len(arguments) == 0 {
+		return result
+	}
+	result.maven = true
+
+	var mirrors []mavenMirror
+	for _, file := range settings {
+		root, ok := p.mavenXML(file)
+		if !ok {
+			continue
+		}
+		result.add(mavenServerChecks(file.path, root)...)
+		for _, node := range childrenOf(root.Child("mirrors"), "mirror") {
+			mirrors = append(mirrors, mavenMirror{id: childText(node, "id"), mirrorOf: childText(node, "mirrorOf"), url: childText(node, "url"), file: file.path})
+		}
+	}
+	var repositories []mavenRepository
+	for _, file := range slices.Concat(poms, settings) {
+		root, ok := p.mavenXML(file)
+		if !ok {
+			continue
+		}
+		properties := map[string]string{}
+		if node := root.Child("properties"); node != nil {
+			for _, property := range node.Children {
+				properties[property.Name] = strings.TrimSpace(property.Text)
+			}
+		}
+		holders := []*xmltree.Node{root}
+		holders = append(holders, childrenOf(root.Child("profiles"), "profile")...)
+		for _, holder := range holders {
+			for _, group := range []struct{ list, item string }{{"repositories", "repository"}, {"pluginRepositories", "pluginRepository"}} {
+				for _, node := range childrenOf(holder.Child(group.list), group.item) {
+					repositories = append(repositories, mavenRepository{id: childText(node, "id"), url: mavenValue(childText(node, "url"), properties), file: file.path, plugins: group.item == "pluginRepository"})
+				}
+			}
+			if target := holder.Child("distributionManagement").Child("repository"); target != nil {
+				result.mavenURL(p, domain, file.path, "distributionManagement.repository", mavenValue(childText(target, "url"), properties))
+			}
+		}
+	}
+	target := result.mavenRoutes(p, domain, repositories, mirrors)
+	result.mavenTLSChecks(target, arguments, env)
+	return result
+}
+
+func childrenOf(node *xmltree.Node, name string) []*xmltree.Node {
+	if node == nil {
+		return nil
+	}
+	var children []*xmltree.Node
+	for _, child := range node.Children {
+		if child.Name == name {
+			children = append(children, child)
+		}
+	}
+	return children
+}
+
+func childText(node *xmltree.Node, name string) string {
+	if child := node.Child(name); child != nil {
+		return strings.TrimSpace(child.Text)
+	}
+	return ""
+}
+
+// mavenValue fills in properties the same file defines. Anything else, such as
+// ${env.NAME}, stays a reference.
+func mavenValue(value string, properties map[string]string) string {
+	return mavenReference.ReplaceAllStringFunc(value, func(reference string) string {
+		if known, ok := properties[reference[2:len(reference)-1]]; ok {
+			return known
+		}
+		return reference
+	})
+}
+
+func (p *project) mavenXML(file projectFile) (*xmltree.Node, bool) {
+	root, err := xmltree.Parse([]byte(file.content))
+	if err != nil {
+		note := NotChecked{Check: mavenNotReadCheckName, Reason: fmt.Sprintf("%s could not be read as XML, so its repositories were not checked.", servertext.Line(file.path))}
+		if !slices.Contains(p.notes, note) {
+			p.notes = append(p.notes, note)
+		}
+		return nil, false
+	}
+	return root, true
+}
+
+// mavenPOMs returns the POMs of the directory and its parents, and the modules
+// the directory's own POM lists, at any depth.
+func (p *project) mavenPOMs() []projectFile {
+	var poms []projectFile
+	seen := map[string]bool{}
+	for _, dir := range p.dirs {
+		if file, outcome := p.read(path.Join(dir, "pom.xml")); outcome == readOK {
+			poms = append(poms, file)
+			seen[file.path] = true
+		}
+	}
+	if len(poms) == 0 || path.Dir(poms[0].path) != path.Clean(p.dirs[0]) {
+		return poms
+	}
+	modules := 0
+	for queue := poms[:1:1]; len(queue) > 0; queue = queue[1:] {
+		root, err := xmltree.Parse([]byte(queue[0].content))
+		if err != nil {
+			continue
+		}
+		root.Walk(func(node *xmltree.Node) {
+			// Maven 4 calls modules subprojects.
+			if node.Name != "module" && node.Name != "subproject" {
+				return
+			}
+			location := path.Join(path.Dir(queue[0].path), strings.ReplaceAll(strings.TrimSpace(node.Text), `\`, "/"))
+			if path.Ext(location) != ".xml" {
+				location = path.Join(location, "pom.xml")
+			}
+			if seen[location] || !fs.ValidPath(location) {
+				return
+			}
+			seen[location] = true
+			if modules++; modules > maxMavenModules {
+				if modules == maxMavenModules+1 {
+					p.notes = append(p.notes, NotChecked{Check: "file_count", Reason: fmt.Sprintf("%s lists more modules; only the first %d were read.", servertext.Line(poms[0].path), maxMavenModules)})
+				}
+				return
+			}
+			if file, outcome := p.read(location); outcome == readOK {
+				poms = append(poms, file)
+				queue = append(queue, file)
+			}
+		})
+	}
+	return poms
+}
+
+type mavenArguments struct {
+	source string
+	values []string
+}
+
+// mavenSettings returns the committed settings files, those .mvn/maven.config
+// names included, and the arguments of the nearest .mvn folder. A settings.xml
+// alone does not make a Maven project: other tools use the name too.
+func (p *project) mavenSettings(poms []projectFile) ([]projectFile, []mavenArguments) {
+	names := slices.Clone(mavenSettingsNames)
+	var arguments []mavenArguments
+	for _, name := range []string{".mvn/maven.config", ".mvn/jvm.config"} {
+		file, ok := p.nearest(name)
+		if !ok {
+			continue
+		}
+		var values []string
+		for _, value := range mavenArgument.FindAllString(file.content, -1) {
+			values = append(values, strings.Trim(value, `"'`))
+		}
+		arguments = append(arguments, mavenArguments{source: file.path, values: values})
+		for index, value := range values {
+			named := ""
+			switch {
+			case (value == "-s" || value == "--settings") && index+1 < len(values):
+				named = values[index+1]
+			case strings.HasPrefix(value, "--settings="):
+				named = strings.TrimPrefix(value, "--settings=")
+			}
+			if named = path.Clean(strings.ReplaceAll(named, `\`, "/")); named != "." && fs.ValidPath(named) && !slices.Contains(names, named) {
+				names = append(names, named)
+			}
+		}
+	}
+	var files []projectFile
+	for _, name := range names {
+		file, ok := p.nearest(name)
+		if !ok {
+			continue
+		}
+		if root, err := xmltree.Parse([]byte(file.content)); err == nil && root.Name != "settings" || err != nil && len(poms) == 0 {
+			continue
+		}
+		files = append(files, file)
+	}
+	return files, arguments
+}
+
+func mavenServerChecks(file string, root *xmltree.Node) []Check {
+	var checks []Check
+	for _, server := range childrenOf(root.Child("servers"), "server") {
+		for _, key := range []string{"password", "passphrase"} {
+			value := childText(server, key)
+			if value == "" || (mavenReference.MatchString(value) && mavenReference.ReplaceAllString(value, "") == "") {
+				continue
+			}
+			setting := servertext.Line("servers." + childText(server, "id") + "." + key)
+			if containsLiteralTokenSecret(value) && !encryptedPassword.MatchString(value) {
+				checks = append(checks, literalTokenCheck(servertext.Line(file), setting))
+			} else {
+				checks = append(checks, committedCredentialCheck(servertext.Line(file), setting))
+			}
+		}
+	}
+	return checks
+}
+
+// mavenURL records one repository address and, when it names a Feed, checks
+// that it is the Feed Base URL. Maven and Gradle accept it with and without the
+// slash at the end.
+func (r *reading) mavenURL(p *project, domain packageClientDomain, file string, setting string, rawURL string) *Feed {
+	return r.jvmRepositoryURL(p, domain, file, mavenClient, mavenNotReadCheckName, setting, rawURL)
+}
+
+func (r *reading) jvmRepositoryURL(p *project, domain packageClientDomain, file string, client string, dynamicCheck string, setting string, rawURL string) *Feed {
+	if strings.Contains(rawURL, "$") {
+		p.notes = append(p.notes, NotChecked{Check: dynamicCheck, Reason: fmt.Sprintf("%s computes the address of %s, so it was not checked.", servertext.Line(file), servertext.Line(setting))})
+		return nil
+	}
+	if !isHTTPSource(rawURL) {
+		return nil
+	}
+	declaration, rest, plain := domain.declarationOfAnyScheme(file, client, ProtocolMaven, setting, rawURL)
+	r.declare(declaration)
+	r.add(urlCredentialChecks(declaration.Source, declaration.Setting, rawURL, true)...)
+	if declaration.Feed == nil {
+		return nil
+	}
+	feed := *declaration.Feed
+	switch {
+	case plain:
+		r.add(wrongRegistryCheck(declaration, feed.BaseURL, "a Feed is reached over https only"))
+	case rest != "" && rest != "/":
+		r.add(wrongRegistryCheck(declaration, feed.BaseURL, "a Maven repository is the Feed Base URL itself"))
+	default:
+		r.add(readyCheck(declaration, fmt.Sprintf("%s points %s at Feed %s.", declaration.Source, clientLabel(client), feed.Slug())))
+	}
+	return declaration.Feed
+}
+
+func clientLabel(client string) string {
+	if client == gradleClient {
+		return "Gradle"
+	}
+	return "Maven"
+}
+
+// mavenRoutes follows each repository through the committed mirrors and
+// reports those that lead elsewhere, once a Feed is among them. Maven always
+// adds Maven Central unless a repository with the ID central takes its place.
+func (r *reading) mavenRoutes(p *project, domain packageClientDomain, repositories []mavenRepository, mirrors []mavenMirror) *Feed {
+	var target *Feed
+	var named string
+	feedOf := map[string]*Feed{}
+	record := func(file string, setting string, rawURL string) {
+		feed := r.mavenURL(p, domain, file, setting, rawURL)
+		if feed == nil {
+			return
+		}
+		feedOf[rawURL] = feed
+		if target == nil {
+			target, named = feed, file
+		}
+	}
+	for _, mirror := range mirrors {
+		record(mirror.file, "mirrors."+mirror.id, mirror.url)
+	}
+	for _, repository := range repositories {
+		record(repository.file, mavenSetting(repository), repository.url)
+	}
+	if target == nil {
+		return nil
+	}
+	for _, plugins := range []bool{false, true} {
+		if !slices.ContainsFunc(repositories, func(repository mavenRepository) bool {
+			return repository.plugins == plugins && repository.id == mavenCentralID
+		}) {
+			repositories = append(repositories, mavenRepository{id: mavenCentralID, url: mavenCentralURL, plugins: plugins})
+		}
+	}
+	at := servertext.Line(named)
+	var central []string
+	for _, repository := range repositories {
+		address := repository.url
+		if mirror, ok := mirrorFor(mirrors, repository); ok {
+			address = mirror.url
+		}
+		if feedOf[address] != nil || strings.Contains(address, "$") || !isHTTPSource(address) {
+			continue
+		}
+		if repository.file == "" && address == mavenCentralURL {
+			kind := "packages"
+			if repository.plugins {
+				kind = "plugins"
+			}
+			central = append(central, kind)
+			continue
+		}
+		from := servertext.Line(firstNonEmpty(repository.file, named))
+		r.add(check(
+			"registry_route_bypasses_packagemaze",
+			StatusWarning,
+			fmt.Sprintf("%s takes %s from %s, outside Feed %s.", from, servertext.Line(mavenSetting(repository)), urlHost(address), target.Slug()),
+			"Prefer linking that repository to the Feed and removing it here, so every build goes through PackageMaze. Keep it only for an intentional gradual migration.",
+		).at(from).forFeed(*target))
+	}
+	if len(central) > 0 {
+		r.add(check(
+			"registry_route_bypasses_packagemaze",
+			StatusWarning,
+			fmt.Sprintf("%s names Feed %s, but Maven still takes %s from Maven Central when the Feed does not serve them, unless a mirror in your user-level settings.xml covers it.", at, target.Slug(), strings.Join(central, " and ")),
+			"Add a mirror with <mirrorOf>*</mirrorOf> and the Feed Base URL to settings.xml, or give the Feed's repository and pluginRepository the ID central.",
+		).at(at).forFeed(*target))
+	}
+	return target
+}
+
+func mavenSetting(repository mavenRepository) string {
+	list := "repositories."
+	if repository.plugins {
+		list = "pluginRepositories."
+	}
+	return list + repository.id
+}
+
+// mirrorFor picks a mirror as Maven does: one that names the repository's ID
+// first, then the first one whose pattern matches.
+func mirrorFor(mirrors []mavenMirror, repository mavenRepository) (mavenMirror, bool) {
+	for _, mirror := range mirrors {
+		if mirror.mirrorOf == repository.id {
+			return mirror, true
+		}
+	}
+	for _, mirror := range mirrors {
+		matched := false
+		for _, pattern := range strings.Split(mirror.mirrorOf, ",") {
+			pattern = strings.TrimSpace(pattern)
+			if excluded, ok := strings.CutPrefix(pattern, "!"); ok {
+				if excluded == repository.id {
+					matched = false
+					break
+				}
+				continue
+			}
+			plainHTTP := strings.HasPrefix(strings.ToLower(repository.url), "http://")
+			if pattern == "*" || pattern == repository.id || pattern == "external:*" || (pattern == "external:http:*" && plainHTTP) {
+				matched = true
+			}
+		}
+		if matched {
+			return mirror, true
+		}
+	}
+	return mavenMirror{}, false
+}
+
+// mavenTLSChecks reports switches that turn the certificate check off for every
+// server. Maven 3.9 and later use another HTTP client by default, which ignores
+// the maven.wagon switches and has its own.
+func (r *reading) mavenTLSChecks(target *Feed, arguments []mavenArguments, env ci.LookupEnv) {
+	if target == nil {
+		return
+	}
+	for _, name := range []string{"MAVEN_OPTS", "MAVEN_ARGS"} {
+		if value := envValue(env, name); value != "" {
+			arguments = append(arguments, mavenArguments{source: environmentSourcePrefix + name, values: strings.Fields(value)})
+		}
+	}
+	for _, list := range arguments {
+		at := servertext.Line(list.source)
+		for _, value := range list.values {
+			if match := mavenResolverTLS.FindStringSubmatch(value); match != nil && strings.EqualFold(match[2], "insecure") {
+				r.add(check(
+					"insecure_connection_allowed",
+					StatusFail,
+					fmt.Sprintf("%s sets %s to insecure, so Maven does not check any server's certificate and could send the Token to another server.", at, match[1]),
+					fmt.Sprintf("Remove %s.", match[1]),
+				).at(at).forFeed(*target))
+			}
+			if match := mavenWagonTLSSwitch.FindStringSubmatch(value); match != nil && (match[2] == "" || strings.EqualFold(match[2], "true")) {
+				r.add(check(
+					"insecure_connection_allowed",
+					StatusWarning,
+					fmt.Sprintf("%s sets %s, so Maven before 3.9, or a later one with the wagon transport, does not fully check a server's certificate and could send the Token to another server.", at, match[1]),
+					fmt.Sprintf("Remove %s.", match[1]),
+				).at(at).forFeed(*target))
+			}
+		}
+	}
+}
