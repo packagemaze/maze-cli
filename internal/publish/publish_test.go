@@ -1470,6 +1470,7 @@ func TestWaitForStatusCapsIntervalAndTimeout(t *testing.T) {
 			sleeps = append(sleeps, d)
 			return nil
 		}},
+		sessionFinished,
 	)
 	if err != nil {
 		t.Fatalf("waitForStatus returned error: %v", err)

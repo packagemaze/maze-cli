@@ -390,7 +390,7 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	if len(batches) > 0 {
 		result, err = run.publishBatches(ctx, batches)
 	} else {
-		result, err = run.publish(ctx, client, paths, facts)
+		result, err = run.publish(ctx, client, paths, facts, sessionFinished)
 	}
 	if err != nil && len(result.Artifacts) == 0 {
 		return result, ResolvedConfig{}, err
@@ -457,8 +457,9 @@ func (r sessionRun) tokenStillValid() error {
 	return err
 }
 
-// publish sends facts, read from paths, in one Publish Session.
-func (r sessionRun) publish(ctx context.Context, client Client, paths []string, facts []ArtifactFact) (Result, error) {
+// publish sends facts, read from paths, in one Publish Session, and waits until
+// finished says its status is final.
+func (r sessionRun) publish(ctx context.Context, client Client, paths []string, facts []ArtifactFact, finished func(PublishSessionStatusResponse) bool) (Result, error) {
 	deps, reporter, resolved := r.deps, r.reporter, r.resolved
 	request := CreatePublishSessionRequest{
 		Artifacts: facts,
@@ -508,7 +509,7 @@ func (r sessionRun) publish(ctx context.Context, client Client, paths []string, 
 		if _, err := fmt.Fprintln(reporter, "Waiting for PackageMaze publish status"); err != nil {
 			return Result{}, err
 		}
-		status, err = waitForStatus(ctx, client, resolved.Token, session.Plan.Wait, r.pace)
+		status, err = waitForStatus(ctx, client, resolved.Token, session.Plan.Wait, r.pace, finished)
 		if err != nil {
 			return Result{}, err
 		}
@@ -913,7 +914,11 @@ func boundedSeconds(seconds int, defaultDuration time.Duration, maxDuration time
 	return time.Duration(seconds) * time.Second
 }
 
-func waitForStatus(ctx context.Context, client Client, token string, wait WaitInstruction, pace pacer) (PublishSessionStatusResponse, error) {
+func sessionFinished(status PublishSessionStatusResponse) bool {
+	return status.PublishSession.State == "ready" || status.PublishSession.State == "error"
+}
+
+func waitForStatus(ctx context.Context, client Client, token string, wait WaitInstruction, pace pacer, finished func(PublishSessionStatusResponse) bool) (PublishSessionStatusResponse, error) {
 	if strings.TrimSpace(wait.URL) == "" {
 		return PublishSessionStatusResponse{}, fmt.Errorf("PackageMaze publish plan did not include a status URL")
 	}
@@ -921,6 +926,7 @@ func waitForStatus(ctx context.Context, client Client, token string, wait WaitIn
 	timeout := boundedSeconds(wait.TimeoutSeconds, maxWaitTimeout, maxWaitTimeout)
 	deadline := pace.now().Add(timeout)
 	failing := false
+	var last PublishSessionStatusResponse
 	for {
 		status, err := client.GetStatus(ctx, token, wait.URL)
 		waitDuration := interval
@@ -933,13 +939,16 @@ func waitForStatus(ctx context.Context, client Client, token string, wait WaitIn
 			}
 			waitDuration = max(interval, requestedDelay(err, pace.now()))
 		} else {
-			switch status.PublishSession.State {
-			case "ready", "error":
+			if finished(status) {
 				return status, nil
 			}
+			last = status
 		}
 		remaining := deadline.Sub(pace.now())
 		if remaining <= 0 {
+			if last.PublishSession.State == "error" {
+				return last, nil
+			}
 			if err != nil {
 				return PublishSessionStatusResponse{}, fmt.Errorf("the publish result is unknown: maze could not read the status before the wait timeout, and PackageMaze may still finish the publish; the last status check failed: %w", err)
 			}

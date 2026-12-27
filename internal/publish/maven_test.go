@@ -260,11 +260,21 @@ func TestPublishChecksTheWholeMavenFolderFirst(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
-	if err := checkMavenFileSize(1024 * 1024 * 1024); err != nil {
-		t.Fatalf("1 GiB: %v", err)
-	}
-	if err := checkMavenFileSize(1024*1024*1024 + 1); err == nil {
-		t.Fatal("more than 1 GiB was accepted")
+	t.Run("signature over 64 KiB", func(t *testing.T) {
+		folder := writeTree(t, map[string]string{good: mavenPOM("a", "good", "1.0"), good + ".asc": strings.Repeat("x", 64*1024+1)})
+		server := &mavenServer{}
+		if _, _, err := runMavenPublish(t, server, Config{}, folder); err == nil || !strings.Contains(err.Error(), "a:good:1.0: good-1.0.pom.asc: it has 65537 bytes") || len(server.requests) != 0 {
+			t.Fatalf("err = %v, requests = %d", err, len(server.requests))
+		}
+	})
+	const mib = 1024 * 1024
+	for name, limit := range map[string]int64{"a-1.pom": mib, "a-1-build.pom": mib, "a-1.module": 4 * mib, "a-1.jar.asc": 64 * 1024, "a-1.pom.asc": 64 * 1024, "a-1.jar": 1024 * mib} {
+		if err := checkMavenFileSize(name, limit); err != nil {
+			t.Errorf("%s at its limit: %v", name, err)
+		}
+		if err := checkMavenFileSize(name, limit+1); err == nil {
+			t.Errorf("%s with %d bytes was accepted", name, limit+1)
+		}
 	}
 }
 
@@ -290,6 +300,9 @@ func TestPublishSplitsMavenReleasesWholeAndTheSameWayEachTime(t *testing.T) {
 	addRelease(files, "org.acme", "d", "1.0", 96)
 	addRelease(files, "org.other", "a", "1.0", 1)
 	want := []string{"96 org.acme:a:1.0 org.acme:c:1.0", "41 org.acme:b:1.0 org.other:a:1.0", "96 org.acme:d:1.0"}
+	if len(files) != 233 {
+		t.Fatalf("files = %d", len(files))
+	}
 	folder := writeTree(t, files)
 	var plans []string
 	for range 2 {
@@ -342,7 +355,7 @@ func TestPublishNamesTheMavenReleasesThatFailed(t *testing.T) {
 			status.PublishSession.State = "error"
 			for index := range status.Artifacts {
 				if artifact := &status.Artifacts[index]; strings.HasPrefix(artifact.Artifact.Filename, "b-") {
-					artifact.State = "uploaded"
+					artifact.State = "ready"
 					if strings.HasSuffix(artifact.Artifact.Filename, ".pom") {
 						artifact.State = "error"
 						artifact.Error = &Diagnostic{Message: "The POM names another release."}
@@ -366,7 +379,7 @@ func TestPublishNamesTheMavenReleasesThatFailed(t *testing.T) {
 		{
 			name:   "one release of a session fails",
 			server: &mavenServer{status: failB},
-			states: []string{"org.acme:a ready", "org.acme:b uploaded", "org.acme:b error", "org.acme:c not_started", "org.acme:d not_started"},
+			states: []string{"org.acme:a ready", "org.acme:b ready", "org.acme:b error", "org.acme:c not_started", "org.acme:d not_started"},
 			lines:  "1 of 4: org.acme:a:1.0 published\n2 of 4: org.acme:b:1.0 failed\n3 of 4: org.acme:c:1.0 not started\n4 of 4: org.acme:d:1.0 not started\n",
 			err:    []string{"Publish Session 1 of 3: b-1.0.pom: The POM names another release.", "When the cause is fixed, run the same command again"},
 			total:  "error",
@@ -428,6 +441,67 @@ func TestPublishNamesTheMavenReleasesThatFailed(t *testing.T) {
 			}
 			if !strings.Contains(stderr, test.lines) {
 				t.Fatalf("stderr = %q, want %q", stderr, test.lines)
+			}
+		})
+	}
+}
+
+func TestPublishWaitsForEveryMavenFileAfterOneFailed(t *testing.T) {
+	files := map[string]string{}
+	addRelease(files, "org.acme", "core", "1.0", 1)
+	addRelease(files, "org.other", "core", "1.0", 1)
+	folder := writeTree(t, files)
+	for _, test := range []struct {
+		name    string
+		reverse bool
+		settles bool
+		want    []string
+		line    string
+	}{
+		{"until it is final", false, true, []string{"org.acme:core error", "org.other:core ready"}, "2 of 2: org.other:core:1.0 published\n"},
+		{"in another order", true, true, []string{"org.acme:core error", "org.other:core ready"}, "2 of 2: org.other:core:1.0 published\n"},
+		{"up to the time limit", false, false, []string{"org.acme:core error", "org.other:core processing"}, "2 of 2: org.other:core:1.0 has an unknown result\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checks := 0
+			server := &mavenServer{status: func(_ int, status *PublishSessionStatusResponse) error {
+				checks++
+				status.PublishSession.State = "error"
+				status.Artifacts[0].State = "error"
+				status.Artifacts[0].Error = &Diagnostic{Message: "Other content is published."}
+				if checks < 3 || !test.settles {
+					status.Artifacts[1].State = "processing"
+				}
+				if test.reverse {
+					slices.Reverse(status.Artifacts)
+					status.Artifacts = append(status.Artifacts, ArtifactStatus{State: "ready"})
+				}
+				return nil
+			}}
+			server.t = t
+			now := time.Date(2030, time.January, 2, 3, 0, 0, 0, time.UTC)
+			var stderr bytes.Buffer
+			result, _, err := Run(context.Background(), Config{Feed: "your-org/npm", Wait: true}, []string{folder}, Dependencies{
+				Client: server,
+				Env:    mapLookup(map[string]string{DefaultTokenEnv: "pm_publish_token"}),
+				Now:    func() time.Time { return now },
+				Sleep: func(_ context.Context, wait time.Duration) error {
+					now = now.Add(wait)
+					return nil
+				},
+				Uploader: quietUploader{},
+			}, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "Other content is published.") {
+				t.Fatalf("err = %v", err)
+			}
+			if len(server.requests) != 1 || !slices.Equal(releaseStates(result), test.want) {
+				t.Fatalf("requests = %d, states = %q", len(server.requests), releaseStates(result))
+			}
+			if !strings.HasSuffix(stderr.String(), "1 of 2: org.acme:core:1.0 failed\n"+test.line) {
+				t.Fatalf("stderr = %q", stderr.String())
+			}
+			if test.settles && checks != 3 {
+				t.Fatalf("status checks = %d, want 3", checks)
 			}
 		})
 	}

@@ -99,7 +99,7 @@ func (r sessionRun) publishBatches(ctx context.Context, batches []batch) (Result
 		var result Result
 		err := r.tokenStillValid()
 		if err == nil {
-			result, err = r.publish(ctx, observer, batch.paths, batch.facts)
+			result, err = r.publish(ctx, observer, batch.paths, batch.facts, everyFileFinished)
 		}
 		artifacts := batchArtifacts(batch, result)
 		sessionState := result.State
@@ -166,6 +166,14 @@ func (r sessionRun) publishBatches(ctx context.Context, batches []batch) (Result
 	return total, nil
 }
 
+// everyFileFinished waits longer than sessionFinished: a session is in error as
+// soon as one file failed, while files of other releases can still be published.
+func everyFileFinished(status PublishSessionStatusResponse) bool {
+	return sessionFinished(status) && !slices.ContainsFunc(status.Artifacts, func(artifact ArtifactStatus) bool {
+		return artifact.State != stateReady && artifact.State != stateError
+	})
+}
+
 func (b batch) sessionResult(id string, resumed bool, state string) SessionResult {
 	session := SessionResult{PublishSessionID: id, Resumed: resumed, State: state}
 	if len(b.facts) == 1 {
@@ -190,15 +198,25 @@ func (b batch) errorPrefix(index int, batches int) string {
 }
 
 // batchArtifacts lists every file of the batch in its own order and under the
-// name maze read, with what PackageMaze reported for it.
+// name maze read, with what PackageMaze reported for it. PackageMaze reports the
+// files in the order they were sent. Releases can share a file name, so without
+// that order a file is found by its release as well.
 func batchArtifacts(batch batch, result Result) []ArtifactResult {
-	reported := map[string]ArtifactResult{}
+	type identity struct{ filename, name, version string }
+	reported := map[identity]ArtifactResult{}
 	for _, artifact := range result.Artifacts {
-		reported[artifact.Filename] = artifact
+		reported[identity{artifact.Filename, artifact.PackageName, artifact.PackageVersion}] = artifact
+	}
+	ordered := len(result.Artifacts) == len(batch.facts)
+	for index := 0; ordered && index < len(batch.facts); index++ {
+		ordered = result.Artifacts[index].Filename == batch.facts[index].Filename
 	}
 	artifacts := make([]ArtifactResult, 0, len(batch.facts))
-	for _, fact := range batch.facts {
-		artifact := reported[fact.Filename]
+	for index, fact := range batch.facts {
+		artifact := reported[identity{fact.Filename, fact.PackageName, fact.PackageVersion}]
+		if ordered {
+			artifact = result.Artifacts[index]
+		}
 		artifact.Filename, artifact.PackageName, artifact.PackageVersion = fact.Filename, fact.PackageName, fact.PackageVersion
 		artifacts = append(artifacts, artifact)
 	}

@@ -733,13 +733,14 @@ PackageMaze writes both itself.
 
 `maze` checks the whole folder before it sends anything. It stops when there is a
 snapshot, a file that belongs to no release, a symbolic link, a checksum that
-does not match, a release without a POM or with more than 96 files, a file over
-1 GiB, or a POM that names another release than its folder.
+does not match, a release without a POM or with more than 96 files, a POM that names
+another release than its folder, or a file that is too large: 1 MiB for a POM,
+4 MiB for a `.module` file, 64 KiB for a signature, and 1 GiB for the others.
 
 A release is published completely or not at all. A Publish Session holds up to
 96 files, so a larger folder is split into several, always between releases.
-When releases of a session fail, the others in it stay published, and no further
-session is started. `maze` then exits non-zero and prints for each release
+When releases of a session fail, `maze` still waits for the others in it, which
+stay published, and starts no further session. `maze` then exits non-zero and prints for each release
 whether it is published, failed, has an unknown result, or was not started. With
 publish approval on, each session waits for its own approval, and `maze` prints
 every link. In JSON output, `artifacts` lists every file with its state, and

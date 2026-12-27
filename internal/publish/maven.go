@@ -25,7 +25,9 @@ import (
 const (
 	maxMavenSessionFiles = 96
 	maxMavenFileBytes    = 1 << 30
-	maxComparedPOMBytes  = 1 << 20
+	maxPOMBytes          = 1 << 20
+	maxModuleBytes       = 4 << 20
+	maxSignatureBytes    = 64 << 10
 	maxChecksumFileBytes = 4096
 )
 
@@ -218,16 +220,25 @@ func (r *mavenRelease) check(root string) error {
 		if err != nil {
 			return err
 		}
-		if err := checkMavenFileSize(info.Size()); err != nil {
+		if err := checkMavenFileSize(path.Base(file), info.Size()); err != nil {
 			return fmt.Errorf("%s: %w", servertext.Line(path.Base(file)), err)
 		}
 	}
 	return r.comparePOM(filepath.Join(root, filepath.FromSlash(pom)))
 }
 
-func checkMavenFileSize(size int64) error {
-	if size > maxMavenFileBytes {
-		return fmt.Errorf("it has %d bytes, and PackageMaze takes files up to 1 GiB", size)
+func checkMavenFileSize(name string, size int64) error {
+	limit, words := int64(maxMavenFileBytes), "files up to 1 GiB"
+	switch path.Ext(name) {
+	case ".pom":
+		limit, words = maxPOMBytes, "POMs up to 1 MiB"
+	case ".module":
+		limit, words = maxModuleBytes, ".module files up to 4 MiB"
+	case ".asc":
+		limit, words = maxSignatureBytes, ".asc signatures up to 64 KiB"
+	}
+	if size > limit {
+		return fmt.Errorf("it has %d bytes, and PackageMaze takes %s", size, words)
 	}
 	return nil
 }
@@ -241,12 +252,12 @@ func (r *mavenRelease) comparePOM(location string) error {
 		return err
 	}
 	defer file.Close()
-	content, err := io.ReadAll(io.LimitReader(file, maxComparedPOMBytes+1))
+	content, err := io.ReadAll(io.LimitReader(file, maxPOMBytes))
 	if err != nil {
 		return err
 	}
 	project, err := xmltree.Parse(content)
-	if err != nil || len(content) > maxComparedPOMBytes || project.Name != "project" {
+	if err != nil || project.Name != "project" {
 		return nil
 	}
 	parent := project.Child("parent")
@@ -339,25 +350,19 @@ func readChecksum(location string, size int) (string, error) {
 }
 
 // splitMavenReleases puts each release into the first Publish Session with room
-// for it. A session cannot hold one file name twice, and releases of different
-// groups can share theirs.
+// for it.
 func splitMavenReleases(releases []*mavenRelease) [][]*mavenRelease {
 	var sessions [][]*mavenRelease
-	var names []map[string]bool
+	var sizes []int
 	for _, release := range releases {
-		target := slices.IndexFunc(names, func(taken map[string]bool) bool {
-			return len(taken)+len(release.files) <= maxMavenSessionFiles &&
-				!slices.ContainsFunc(release.files, func(file string) bool { return taken[strings.ToLower(path.Base(file))] })
-		})
+		target := slices.IndexFunc(sizes, func(size int) bool { return size+len(release.files) <= maxMavenSessionFiles })
 		if target < 0 {
 			target = len(sessions)
 			sessions = append(sessions, nil)
-			names = append(names, map[string]bool{})
+			sizes = append(sizes, 0)
 		}
 		sessions[target] = append(sessions[target], release)
-		for _, file := range release.files {
-			names[target][strings.ToLower(path.Base(file))] = true
-		}
+		sizes[target] += len(release.files)
 	}
 	return sessions
 }
