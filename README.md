@@ -308,6 +308,7 @@ maze auth exec \
   --purpose install -- make install
 maze auth exec --feed <organization>/<hex-feed> --purpose install -- mix deps.get
 maze auth exec --feed <organization>/<nuget-feed> --purpose install -- dotnet restore
+maze auth exec --feed <organization>/<maven-feed> --purpose install -- mvn verify
 ```
 
 For npm Feeds it writes a private npm user config, in a new directory only
@@ -513,9 +514,50 @@ command starts keep its environment, with the Token, in memory after `maze` has
 ended. On a machine that you share or reuse, stop that with `dotnet restore
 --disable-build-servers`, which `dotnet build` accepts too.
 
-The command sees the Token as `MAZE_TOKEN` too. The Token is never printed,
-never put in an argument, and never written to a file: the npm user config
-references `${MAZE_TOKEN}`, and the `NuGet.Config` references `%MAZE_TOKEN%`.
+For a Maven Feed it configures Maven 3.9 or later and Coursier (`cs`):
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose install -- mvn verify
+maze auth exec --feed <organization>/<feed> --purpose install -- cs fetch <group>:<artifact>:<version>
+```
+
+| Variable | Value |
+| --- | --- |
+| `MAVEN_ARGS` | `-s` with a private `settings.xml`, options that keep Maven's certificate check on, then your own `MAVEN_ARGS` |
+| `COURSIER_REPOSITORIES` | the Feed URL |
+| `COURSIER_CREDENTIALS` | a private file with the Token, for the Feed's host over `https` only |
+| `COURSIER_MIRRORS` | a private file that sends Maven Central's addresses to the Feed |
+
+In Maven, the Feed is the mirror of every repository, so `pom.xml` needs no
+change. The private `settings.xml` refers to `${env.MAZE_TOKEN}`. It takes the
+place of `~/.m2/settings.xml`, of `.mvn/settings.xml`, and of one named with
+`-s`: your own mirrors, servers, profiles, and proxies do not apply. Name a
+proxy to Java instead. Maven 3.9 reads it with the third option here, Maven 4
+with the fourth:
+
+```sh
+export MAVEN_OPTS="-Dhttps.proxyHost=<host> -Dhttps.proxyPort=<port> -Daether.connector.http.useSystemProperties=true -Daether.transport.apache.useSystemProperties=true"
+```
+
+To publish, use the repository ID `packagemaze` and the Feed URL, for example
+with `-DaltDeploymentRepository=packagemaze::https://pkg.packagemaze.com/<organization>/<feed>`
+and `--purpose publish`. A repository with another ID gets no credential.
+
+`maze` refuses a command, and a `MAVEN_ARGS`, that turns off Maven's certificate
+check, such as `-Dmaven.wagon.http.ssl.insecure=true`. Maven before 3.9 does not
+read `MAVEN_ARGS` and would use Maven Central. `maze` refuses to run it when it
+can tell the version of the `mvn` or `mvnw` it is given; when another program
+starts Maven, check the version yourself. `mvnw` downloads Maven itself from the
+address in `maven-wrapper.properties`, not from the Feed. Maven takes packages
+that are already in `~/.m2/repository` from there.
+
+Coursier still uses a repository that you add with `-r`. A command takes one
+Maven Feed; it can be combined with Feeds of other Artifact Protocols.
+
+The command sees the Token as `MAZE_TOKEN` too. The Token is never printed
+and never put in an argument. Only Coursier's credentials file, written for a
+Maven Feed, holds it: the npm user config references `${MAZE_TOKEN}`, and the
+`NuGet.Config` references `%MAZE_TOKEN%`.
 `maze auth exec` never sets `cafile` or `cert` and never changes your own
 configuration files. `--verbose` names the Feeds and the variables set or
 removed, never a value.
@@ -523,8 +565,8 @@ removed, never a value.
 `maze` exits with the command's exit status. It removes the directory when the
 command ends, fails, or stops on a signal: `SIGINT`, `SIGTERM`, and `SIGHUP`
 are passed to the command, and a command a signal stopped exits with 128 plus
-the signal number. A `SIGKILL` leaves the directory behind, without a Token in
-it. A Feed of any other Artifact Protocol, a `--format`, or a missing command
+the signal number. A `SIGKILL` leaves the directory behind, with a Token in it
+only for a Maven Feed. A Feed of any other Artifact Protocol, a `--format`, or a missing command
 fails before anything runs. Bun, Poetry, PDM, and PyPI publishing tools are
 not configured.
 
@@ -583,6 +625,18 @@ sets for one NuGet Feed, so the same commands need the file named:
 `dotnet tool restore --configfile "$RestoreConfigFile"`. The restored packages
 stay in the image's global packages folder. The `NuGet.Config` is removed when
 the step ends and never holds the Token.
+
+For a Maven Feed the secret ID is `packagemaze_maven`, or starts with it:
+
+```dockerfile
+RUN --mount=type=secret,id=packagemaze_maven \
+    . /run/secrets/packagemaze_maven && mvn package
+```
+
+The Maven bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
+sets for a Maven Feed. The image needs Maven 3.9 or later. The bundle stops the
+step when the image's `MAVEN_ARGS` turns off Maven's certificate check; it cannot
+see the options of the commands after it.
 
 The bundle configures temporary package-client settings scoped to the Feed URL
 and removes the temporary directory automatically when the `RUN` shell exits.
