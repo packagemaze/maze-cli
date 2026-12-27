@@ -37,12 +37,12 @@ func TestAuthExecConfiguresANuGetFeedAndCleansUp(t *testing.T) {
 		t.Fatalf("err = %v\nstderr: %s", err, stderr)
 	}
 	env := h.child.env
-	if env["MAZE_TOKEN"] != execToken || env["NUGET_API_KEY"] != execToken || !strings.Contains(env["NuGetPackageSourceCredentials_packagemaze"], execToken) {
+	if env["MAZE_TOKEN"] != execToken || !strings.Contains(env["NuGetPackageSourceCredentials_packagemaze"], execToken) {
 		t.Errorf("env = %v", env)
 	}
-	for _, name := range []string{"RestoreSources", "nuget_api_key"} {
+	for _, name := range []string{"RestoreSources", "nuget_api_key", "NUGET_API_KEY"} {
 		if _, inherited := env[name]; inherited {
-			t.Errorf("%s was inherited", name)
+			t.Errorf("the command has %s", name)
 		}
 	}
 	if stdout != "" || strings.Contains(stderr, execToken) || !strings.Contains(stderr, "RestoreConfigFile") {
@@ -64,12 +64,32 @@ func TestAuthExecRefusesANuGetFeedItCannotTrust(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) || h.child != nil {
 			t.Errorf("%s: err = %v, ran = %v", url, err, h.child != nil)
 		}
+		if entries, err := os.ReadDir(h.root); err != nil || len(entries) != 0 {
+			t.Errorf("%s: left %v, err = %v", url, entries, err)
+		}
 	}
 }
 
+// Plain http is for a local server only, with --allow-insecure-localhost,
+// which the harness passes.
+func TestAuthExecAcceptsAnHTTPNuGetFeedOnLocalhost(t *testing.T) {
+	h := newExecHarness(t, strings.Replace(nugetFeedResponse, "https://pkg.packagemaze.com", feedOrigin, 1))
+	h.inspect = func(env map[string]string) {
+		content, err := os.ReadFile(env["RestoreConfigFile"])
+		if err != nil || !strings.Contains(string(content), `value="http://127.0.0.1:`) || strings.Contains(string(content), "allowInsecureConnections") {
+			t.Errorf("NuGet.Config = %s, err = %v", content, err)
+		}
+	}
+	if _, stderr, err := h.execute("--feed", "acme/nuget", "--purpose", "install", "--", "dotnet", "restore"); err != nil {
+		t.Fatalf("err = %v\nstderr: %s", err, stderr)
+	}
+	h.assertWorkspaceRemoved()
+}
+
 func TestAuthDockerBundleCreatesANuGetBundle(t *testing.T) {
+	response := nugetFeedResponse
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(writer, nugetFeedResponse)
+		_, _ = io.WriteString(writer, response)
 	}))
 	defer server.Close()
 	run := func(args ...string) (string, string, error) {
@@ -97,5 +117,11 @@ func TestAuthDockerBundleCreatesANuGetBundle(t *testing.T) {
 		if script, err := os.ReadFile(files[0]); err != nil || !strings.Contains(string(script), "RestoreConfigFile") {
 			t.Errorf("script = %s, err = %v", script, err)
 		}
+	}
+	response = strings.Replace(nugetFeedResponse, "https://pkg", "http://pkg", 1)
+	dir := t.TempDir()
+	_, _, err := run("--output-dir", dir)
+	if entries, readErr := os.ReadDir(dir); err == nil || !strings.Contains(err.Error(), "must use https") || readErr != nil || len(entries) != 0 {
+		t.Errorf("plain http: err = %v, left %v, %v", err, entries, readErr)
 	}
 }

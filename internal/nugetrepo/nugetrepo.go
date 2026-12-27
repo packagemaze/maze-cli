@@ -106,10 +106,10 @@ func Config(sources []Source) string {
 `
 }
 
-// Variables carry the Token to the clients: as the API key a push sends, read
-// by NuGet 7.6 and later, and as the credential of each source.
+// Variables carry the Token to the clients as the credential of each source,
+// which a push uses too.
 func Variables(sources []Source, token string) []Var {
-	vars := []Var{{Name: apiKeyEnv, Value: token}}
+	vars := make([]Var, 0, len(sources))
 	for _, source := range sources {
 		vars = append(vars, Var{
 			Name:  credentialsEnvPrefix + source.Name,
@@ -119,10 +119,13 @@ func Variables(sources []Source, token string) []Var {
 	return vars
 }
 
-// Cleared lists inherited variables to remove: MSBuild reads them as
-// properties that replace or add to the file's package sources.
+// Cleared lists inherited variables to remove. MSBuild reads the first two as
+// properties that replace or add to the file's package sources. NuGet 7.6 and
+// later send the API key to whichever server a push names, and a Feed takes it
+// in place of the source's credential, so a key for another registry would
+// reach the Feed and be refused.
 func Cleared() []string {
-	return []string{"RestoreSources", "RestoreAdditionalProjectSources"}
+	return []string{"RestoreSources", "RestoreAdditionalProjectSources", apiKeyEnv}
 }
 
 func attribute(value string) string {

@@ -88,7 +88,7 @@ func newAuthExecCommand(deps auth.Dependencies, execDeps execDependencies) *cobr
 			"npm Feeds: a private npm user config (NPM_CONFIG_USERCONFIG, read by npm and pnpm) with the first Feed as the registry and a Feed-URL-scoped credential for each, plus Corepack's registry and token variables for the first Feed (Yarn Berry reads MAZE_TOKEN from the project's .yarnrc.yml). " +
 			"PyPI Feeds: PIP_INDEX_URL and UV_DEFAULT_INDEX for the first Feed, PIP_EXTRA_INDEX_URL and UV_INDEX for the others. " +
 			"One Hex Feed: private Hex and Rebar3 configuration (HEX_HOME, REBAR_GLOBAL_CONFIG_DIR, REBAR_CACHE_DIR) with the Feed's public key, and the Feed in place of hexpm. " +
-			"NuGet Feeds: a private NuGet.Config with the Feeds as the only package sources, which every MSBuild restore reads through RestoreConfigFile, plus NuGetPackageSourceCredentials_packagemaze and NUGET_API_KEY. The Token is in MAZE_TOKEN.\n\n" +
+			"NuGet Feeds: a private NuGet.Config with the Feeds as the only package sources, which every MSBuild restore reads through RestoreConfigFile, plus NuGetPackageSourceCredentials_packagemaze; an inherited NUGET_API_KEY is removed. The Token is in MAZE_TOKEN.\n\n" +
 			"The Token is never printed, passed as an argument, or written to a file. maze exits with the command's exit status.",
 		Example: "  maze auth exec --feed your-org/npm --purpose install -- npm ci\n" +
 			"  maze auth exec --feed your-org/npm --feed your-org/pypi --purpose install -- make install\n" +

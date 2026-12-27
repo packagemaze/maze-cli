@@ -45,7 +45,7 @@ func TestContributeWritesOneConfigurationForEveryFeed(t *testing.T) {
 	for _, v := range contribution.Set {
 		set[v.Name] = v.Value
 	}
-	if set["RestoreConfigFile"] != filepath.Join("private", "nuget", "NuGet.Config") || set["NUGET_API_KEY"] != token ||
+	if set["RestoreConfigFile"] != filepath.Join("private", "nuget", "NuGet.Config") ||
 		!strings.Contains(set["NuGetPackageSourceCredentials_packagemaze"], token) ||
 		!strings.Contains(set["NuGetPackageSourceCredentials_packagemaze_2"], token) {
 		t.Errorf("set = %v", set)
@@ -56,7 +56,7 @@ func TestContributeWritesOneConfigurationForEveryFeed(t *testing.T) {
 		!strings.Contains(config, `"https://pkg.packagemaze.com/acme/other/v3/index.json"`) {
 		t.Errorf("files = %v", files)
 	}
-	if strings.Join(contribution.Clear, " ") != "RestoreSources RestoreAdditionalProjectSources" {
+	if strings.Join(contribution.Clear, " ") != "RestoreSources RestoreAdditionalProjectSources NUGET_API_KEY" {
 		t.Errorf("cleared = %v", contribution.Clear)
 	}
 }

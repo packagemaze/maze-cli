@@ -122,7 +122,7 @@ func TestVariablesCarryTheTokenForEachSource(t *testing.T) {
 		got[v.Name] = v.Value
 	}
 	credential := "Username=__token__;Password=" + token + ";ValidAuthenticationTypes=Basic"
-	if len(got) != 3 || got["NUGET_API_KEY"] != token ||
+	if len(got) != 2 ||
 		got["NuGetPackageSourceCredentials_packagemaze"] != credential ||
 		got["NuGetPackageSourceCredentials_packagemaze_2"] != credential {
 		t.Errorf("variables = %v", got)

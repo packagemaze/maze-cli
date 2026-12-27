@@ -50,7 +50,7 @@ func runScript(t *testing.T, commands string) (string, string, error) {
 	}
 	command := exec.Command(shell, "-c", ". "+dockerbundle.ShellQuote(secret)+" && "+commands)
 	command.Dir = dir
-	command.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + temporary, "RestoreSources=https://other.example/index.json"}
+	command.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + temporary, "RestoreSources=https://other.example/index.json", "NUGET_API_KEY=other"}
 	output, err := command.CombinedOutput()
 	return string(output), temporary, err
 }
@@ -67,7 +67,7 @@ func TestScriptWritesPrivateConfigurationAndRemovesIt(t *testing.T) {
 	output, temporary, err := runScript(t, `
 cat "$RestoreConfigFile"
 echo "MODE=$(ls -l "$RestoreConfigFile" | cut -c1-10)"
-sh -c 'echo "ENV=$MAZE_TOKEN $NUGET_API_KEY $NuGetPackageSourceCredentials_packagemaze SOURCES=${RestoreSources:-}"'
+sh -c 'echo "ENV=$MAZE_TOKEN $NuGetPackageSourceCredentials_packagemaze CLEARED=${RestoreSources:-}${NUGET_API_KEY:-}"'
 ! grep -r `+token+` "$PACKAGEMAZE_NUGET_CONFIG_DIR" && echo NO_TOKEN_IN_FILES`)
 	if err != nil {
 		t.Fatalf("script failed: %v\n%s", err, output)
@@ -76,7 +76,7 @@ sh -c 'echo "ENV=$MAZE_TOKEN $NUGET_API_KEY $NuGetPackageSourceCredentials_packa
 		`<add key="packagemaze" value="https://pkg.packagemaze.com/acme/nuget/v3/index.json" protocolVersion="3" />`,
 		`<add key="ClearTextPassword" value="%MAZE_TOKEN%" />`,
 		"MODE=-rw-------\n",
-		"ENV=" + token + " " + token + " Username=__token__;Password=" + token + ";ValidAuthenticationTypes=Basic SOURCES=\n",
+		"ENV=" + token + " Username=__token__;Password=" + token + ";ValidAuthenticationTypes=Basic CLEARED=\n",
 		"NO_TOKEN_IN_FILES\n",
 	} {
 		if !strings.Contains(output, want) {

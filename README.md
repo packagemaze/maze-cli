@@ -431,14 +431,14 @@ any of them. The variables it sets are:
 | --- | --- |
 | `RestoreConfigFile` | the private `NuGet.Config`, which refers to `%MAZE_TOKEN%` |
 | `NuGetPackageSourceCredentials_packagemaze` | the Token, for the source of that name |
-| `NUGET_API_KEY` | the Token, which `dotnet nuget push` and `nuget.exe push` send as the API key from NuGet 7.6 |
 
 The Feeds are the only package sources of these restores. NuGet reads neither
 the project's `NuGet.Config` nor your own, so other settings in them, such as a
 proxy, do not apply. A source added with `--source`, `RestoreSources`, or
 `RestoreAdditionalProjectSources` serves no package, and the restore fails if
 it needs one from there. Inherited `RestoreSources` and
-`RestoreAdditionalProjectSources` variables are removed. Three things are not
+`RestoreAdditionalProjectSources` variables are removed, because they would
+change the sources. Three things are not
 covered:
 
 - `--configfile`, or `RestoreConfigFile` set in a project file or in
@@ -478,10 +478,16 @@ the source `packagemaze`, and the variable signs these commands in:
 </configuration>
 ```
 
-NuGet matches that credential by the source's name, not by its URL, and sends
-`NUGET_API_KEY` to whichever server a push names. Use the name `packagemaze`
-only for a PackageMaze Feed, and do not push to another registry inside `maze
-auth exec`.
+NuGet matches that credential by the source's name, not by its URL. Give the
+name `packagemaze` only to the Feed: a source of that name with another address
+would get the Token.
+
+A push to the Feed signs in with the source's credential and needs no API key.
+NuGet warns that no API key was provided, and sends the package twice, because
+it waits to be asked for the credential. An inherited `NUGET_API_KEY` is
+removed: from NuGet 7.6 a push sends it to whichever server it names, and a key
+for another registry would be refused by the Feed. To push to another registry
+in the same command, pass its key with `--api-key`.
 
 `maze` accepts only an `https` Feed URL and never sets
 `allowInsecureConnections`, so NuGet checks the server's certificate.
