@@ -88,7 +88,14 @@ func (e *RefusedError) Error() string {
 	return message
 }
 
-// Client speaks the Token Flow endpoints under the PackageMaze API root.
+// Revoked records a confirmed server-side self-revocation of a PackageMaze Token.
+type Revoked struct {
+	Status    string `json:"status"`
+	TokenID   string `json:"token_id,omitempty"`
+	RevokedAt string `json:"revoked_at,omitempty"`
+}
+
+// Client speaks the auth endpoints under the PackageMaze API root.
 type Client struct {
 	APIURL     string
 	HTTPClient *http.Client
@@ -122,6 +129,69 @@ func (c Client) Collect(ctx context.Context, started Started) (*Collected, error
 	return &collected, nil
 }
 
+// Revoke revokes the presented bearer Token on PackageMaze using the Token
+// itself. Redirects are refused so the Token Secret cannot leave the configured
+// API host, and the Token Secret is redacted from every error string.
+func (c Client) Revoke(ctx context.Context, token string) (Revoked, error) {
+	secret := strings.TrimSpace(token)
+	if secret == "" {
+		return Revoked{}, errors.New("Token Secret must not be empty")
+	}
+	if strings.ContainsAny(secret, "\r\n\x00") {
+		return Revoked{}, errors.New("Token Secret contains unsupported control characters")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.APIURL, "/")+"/auth/token/revoke", nil)
+	if err != nil {
+		return Revoked{}, fmt.Errorf("build Token revoke request: %s", servertext.Line(err.Error(), secret))
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Authorization", "Bearer "+secret)
+	request.Header.Set(version.PackageMazeClientVersionHeader, version.PackageMazeClientVersion())
+
+	httpClient := c.httpClient()
+	response, err := httpClient.Do(request)
+	if err != nil {
+		return Revoked{}, requestFailed(ctx, err, secret)
+	}
+	defer response.Body.Close()
+
+	content, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
+	if response.StatusCode >= 300 {
+		return Revoked{}, refused(response, content, secret)
+	}
+	if response.StatusCode == http.StatusNoContent {
+		return Revoked{Status: "revoked"}, nil
+	}
+	if readErr != nil {
+		return Revoked{}, fmt.Errorf("%w: read HTTP %d answer: %s", errUnanswered, response.StatusCode, servertext.Line(readErr.Error(), secret))
+	}
+	var revoked Revoked
+	if err := json.Unmarshal(content, &revoked); err != nil {
+		return Revoked{}, fmt.Errorf("%w: HTTP %d answer was not valid JSON: %s", errUnanswered, response.StatusCode, servertext.Line(err.Error(), secret))
+	}
+	if revoked.Status != "revoked" {
+		return Revoked{}, fmt.Errorf("%w: PackageMaze did not confirm Token revocation", errUnanswered)
+	}
+	return revoked, nil
+}
+
+func (c Client) httpClient() *http.Client {
+	baseClient := c.HTTPClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	httpClient := *baseClient
+	if httpClient.Timeout <= 0 {
+		httpClient.Timeout = defaultHTTPTimeout
+	}
+	// Never follow redirects: a redirect could replay collect_secret or token_secret
+	// to another host or over cleartext HTTP.
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &httpClient
+}
+
 // post sends body and decodes a 2xx answer into out. secrets are values in body
 // that must never appear in a refusal's text.
 func (c Client) post(ctx context.Context, child string, body any, out any, secrets ...string) (int, error) {
@@ -136,19 +206,7 @@ func (c Client) post(ctx context.Context, child string, body any, out any, secre
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set(version.PackageMazeClientVersionHeader, version.PackageMazeClientVersion())
-	baseClient := c.HTTPClient
-	if baseClient == nil {
-		baseClient = &http.Client{Timeout: defaultHTTPTimeout}
-	}
-	httpClient := *baseClient
-	if httpClient.Timeout <= 0 {
-		httpClient.Timeout = defaultHTTPTimeout
-	}
-	// Never follow redirects: a redirect could replay collect_secret or token_secret
-	// to another host or over cleartext HTTP.
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	httpClient := c.httpClient()
 	response, err := httpClient.Do(request)
 	if err != nil {
 		return 0, requestFailed(ctx, err, secrets...)

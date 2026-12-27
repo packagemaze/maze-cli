@@ -79,15 +79,22 @@ func newAuthEnvCommand(deps auth.Dependencies) *cobra.Command {
 func newAuthLogoutCommand(deps auth.Dependencies) *cobra.Command {
 	var organization string
 	var profile string
+	var all bool
+	var allowInsecureLocalhost bool
 	command := &cobra.Command{
 		Use:   "logout",
-		Short: "Remove a saved profile and delete its Token from the OS keyring",
-		Long: "Delete a saved profile from credentials.json and remove its PackageMaze Token (plus any unshared PyPI keyring entries) from the OS keyring.\n\n" +
-			"This removes local credentials only; to revoke the Token on PackageMaze, revoke it in Organization settings.",
-		Example: "  maze auth logout --org your-org\n" +
-			"  maze auth logout --profile release",
+		Short: "Revoke a saved login Token on PackageMaze and remove its profile",
+		Long: "Revoke the saved PackageMaze Token on PackageMaze, then delete its profile from credentials.json and remove its Token (plus any unshared PyPI keyring entries) from the OS keyring.\n\n" +
+			"When PackageMaze cannot be reached, does not support self-revocation, or reports the Token is already expired or revoked, the local profile and keyring entries are still removed and the command states whether revocation happened.",
+		Example: "  maze auth logout\n" +
+			"  maze auth logout --org your-org\n" +
+			"  maze auth logout --profile release\n" +
+			"  maze auth logout --all",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if all && (strings.TrimSpace(organization) != "" || strings.TrimSpace(profile) != "") {
+				return errors.New("--all cannot be combined with --org or --profile")
+			}
 			if deps.ConfigDir == nil {
 				return errors.New("no user config directory is configured")
 			}
@@ -100,26 +107,214 @@ func newAuthLogoutCommand(deps auth.Dependencies) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			target, err := selectLogoutProfile(profiles, organization, profile, path)
+			targets, err := selectLogoutProfiles(profiles, organization, profile, all, path)
 			if err != nil {
 				return err
 			}
-			removed, err := login.DeleteProfileWithSecret(path, target, deps.SecretStore)
-			if err != nil {
+			if len(targets) == 0 {
+				_, err = fmt.Fprintln(cmd.ErrOrStderr(), "No saved PackageMaze profiles found.")
 				return err
 			}
-			_, err = fmt.Fprintf(
-				cmd.OutOrStdout(),
-				"Removed profile %s (Organization %s) and deleted its Token from the OS keyring.\n",
-				servertext.Line(target),
-				servertext.Line(removed.Organization),
-			)
-			return err
+
+			opts := login.LogoutOptions{
+				AllowInsecureLocalhost: allowInsecureLocalhost,
+				DefaultAPIURL:          strings.TrimRight(auth.DefaultBaseURL, "/") + "/v1",
+				HTTPClient:             deps.HTTPClient,
+				SecretStore:            deps.SecretStore,
+				Now:                    deps.Now,
+			}
+
+			var cleanupErrs []error
+			for _, target := range targets {
+				result, logoutErr := login.LogoutProfile(cmd.Context(), path, target, opts)
+				if logoutErr != nil {
+					if result.RevokeState == login.RevokeStateRevoked {
+						_, _ = fmt.Fprintf(
+							cmd.ErrOrStderr(),
+							"Note: revoked Token for profile %s (Organization %s) on PackageMaze, but removing local credentials failed.\n",
+							servertext.Line(target),
+							servertext.Line(result.Organization),
+						)
+					}
+					if !all {
+						return logoutErr
+					}
+					profileErr := fmt.Errorf("profile %s: %w", servertext.Line(target), logoutErr)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Error: %s\n", servertext.Line(profileErr.Error()))
+					cleanupErrs = append(cleanupErrs, profileErr)
+					continue
+				}
+				if writeErr := writeLogoutResult(cmd, result); writeErr != nil {
+					return writeErr
+				}
+			}
+			return errors.Join(cleanupErrs...)
 		},
 	}
 	command.Flags().StringVar(&organization, "org", "", "PackageMaze Organization slug")
 	command.Flags().StringVar(&profile, "profile", "", "Saved profile name")
+	command.Flags().BoolVar(&all, "all", false, "Revoke and remove every saved profile")
+	command.Flags().BoolVar(&allowInsecureLocalhost, "allow-insecure-localhost", false, "Allow http saved API URLs only for localhost development")
 	return command
+}
+
+func selectLogoutProfiles(profiles map[string]login.Profile, organization string, profileName string, all bool, path string) ([]string, error) {
+	if all {
+		names := make([]string, 0, len(profiles))
+		for name := range profiles {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return names, nil
+	}
+	target, err := selectLogoutProfile(profiles, organization, profileName, path)
+	if err != nil {
+		return nil, err
+	}
+	return []string{target}, nil
+}
+
+func writeLogoutResult(cmd *cobra.Command, result login.LogoutResult) error {
+	name := servertext.Line(result.Profile)
+	org := servertext.Line(result.Organization)
+	detail := servertext.Line(result.RevokeDetail)
+	expiresAt := servertext.Line(result.ExpiresAt)
+
+	switch result.RevokeState {
+	case login.RevokeStateRevoked:
+		_, err := fmt.Fprintf(
+			cmd.OutOrStdout(),
+			"Removed profile %s (Organization %s) and revoked its Token on PackageMaze.\n",
+			name,
+			org,
+		)
+		return err
+
+	case login.RevokeStateRejected:
+		if result.LocallyExpired {
+			if _, err := fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"Removed profile %s (Organization %s); its Token had already expired.\n",
+				name,
+				org,
+			); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(
+				cmd.ErrOrStderr(),
+				"Note: PackageMaze rejected the Token for profile %s (it expired at %s); local credentials were removed.\n",
+				name,
+				expiresAt,
+			)
+			return nil
+		}
+		if _, err := fmt.Fprintf(
+			cmd.OutOrStdout(),
+			"Removed profile %s (Organization %s) locally; PackageMaze rejected the Token (it may already be revoked, expired, or ineligible for self-revocation).\n",
+			name,
+			org,
+		); err != nil {
+			return err
+		}
+		if detail != "" {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Note: PackageMaze answered for profile %s: %s\n", name, detail)
+		}
+		return nil
+
+	case login.RevokeStateUnsupported:
+		if _, err := fmt.Fprintf(
+			cmd.OutOrStdout(),
+			"Removed profile %s (Organization %s) locally; its Token was not revoked on PackageMaze.\n",
+			name,
+			org,
+		); err != nil {
+			return err
+		}
+		if result.LocallyExpired {
+			_, _ = fmt.Fprintf(
+				cmd.ErrOrStderr(),
+				"Note: this PackageMaze server does not support Token self-revocation, and the Token in profile %s already expired at %s.\n",
+				name,
+				expiresAt,
+			)
+			return nil
+		}
+		_, _ = fmt.Fprintf(
+			cmd.ErrOrStderr(),
+			"Warning: this PackageMaze server does not support Token self-revocation yet; revoke the Token for profile %s in Organization settings if it is still active.\n",
+			name,
+		)
+		return nil
+
+	case login.RevokeStateNoSecret:
+		if _, err := fmt.Fprintf(
+			cmd.OutOrStdout(),
+			"Removed profile %s (Organization %s) locally; its Token was not revoked on PackageMaze.\n",
+			name,
+			org,
+		); err != nil {
+			return err
+		}
+		if result.LocallyExpired {
+			_, _ = fmt.Fprintf(
+				cmd.ErrOrStderr(),
+				"Note: no Token for profile %s was found in the OS keyring, and its Token already expired at %s.\n",
+				name,
+				expiresAt,
+			)
+			return nil
+		}
+		_, _ = fmt.Fprintf(
+			cmd.ErrOrStderr(),
+			"Warning: no Token for profile %s was found in the OS keyring, so it could not be revoked on PackageMaze; revoke it in Organization settings if it is still active.\n",
+			name,
+		)
+		return nil
+
+	case login.RevokeStateUnsafeURL:
+		if _, err := fmt.Fprintf(
+			cmd.OutOrStdout(),
+			"Removed profile %s (Organization %s) locally; its Token was not revoked on PackageMaze.\n",
+			name,
+			org,
+		); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(
+			cmd.ErrOrStderr(),
+			"Warning: skipped revoking Token for profile %s on PackageMaze because its saved API URL was refused (%s); revoke it in Organization settings if it is still active.\n",
+			name,
+			detail,
+		)
+		return nil
+
+	default:
+		if _, err := fmt.Fprintf(
+			cmd.OutOrStdout(),
+			"Removed profile %s (Organization %s) locally; its Token was not revoked on PackageMaze.\n",
+			name,
+			org,
+		); err != nil {
+			return err
+		}
+		if result.LocallyExpired {
+			_, _ = fmt.Fprintf(
+				cmd.ErrOrStderr(),
+				"Note: could not revoke Token for profile %s on PackageMaze (%s), and its Token already expired at %s.\n",
+				name,
+				detail,
+				expiresAt,
+			)
+			return nil
+		}
+		_, _ = fmt.Fprintf(
+			cmd.ErrOrStderr(),
+			"Warning: could not revoke Token for profile %s on PackageMaze (%s); revoke it in Organization settings if it is still active.\n",
+			name,
+			detail,
+		)
+		return nil
+	}
 }
 
 func bindProfileLookupFlags(command *cobra.Command, flags *profileLookupFlags) {
