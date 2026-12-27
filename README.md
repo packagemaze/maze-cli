@@ -694,7 +694,8 @@ The Maven bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
 sets for a Maven Feed. Give Gradle its init script yourself:
 `gradle --no-daemon --init-script "$MAZE_GRADLE_INIT_SCRIPT" build`. The image needs Maven 3.9 or later. The bundle stops the
 step when the image's `MAVEN_ARGS` turns off Maven's certificate check; it cannot
-see the options of the commands after it.
+see the options of the commands after it. Its Token only downloads: to publish
+inside a build, set `MAZE_PUBLISH_TOKEN` from a second build secret.
 
 The bundle configures temporary package-client settings scoped to the Feed URL
 and removes the temporary directory automatically when the `RUN` shell exits.
