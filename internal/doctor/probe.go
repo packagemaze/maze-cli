@@ -72,15 +72,18 @@ func NewHTTPProber(httpClient *http.Client, allowInsecureLocalhost bool) *HTTPPr
 	return &HTTPProber{allowInsecureLocalhost: allowInsecureLocalhost, httpClient: &client}
 }
 
-// probeURL is the npm whoami control, the PyPI Simple API root, or the Hex
-// repository's public key: each needs a Token with Read access to the Feed and
-// none changes anything.
+// probeURL is the npm whoami control, the PyPI Simple API root, the Hex
+// repository's public key, or the NuGet service index. None changes anything,
+// and each needs a Token with Read access to the Feed, except the service
+// index, which also answers a Token that can only publish.
 func probeURL(feed Feed, protocol ArtifactProtocol) string {
 	switch protocol {
 	case ProtocolPyPI:
 		return feed.SimpleURL()
 	case ProtocolHex:
 		return feed.HexPublicKeyURL()
+	case ProtocolNuGet:
+		return feed.NuGetServiceIndexURL()
 	}
 	return feed.BaseURL + "-/whoami"
 }
@@ -95,8 +98,12 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 		return ProbeResult{Outcome: ProbeUnexpected, Err: err}
 	}
 	probeSecrets := []string{request.Token}
-	if request.Protocol == ProtocolPyPI {
-		httpRequest.Header.Set("Accept", "application/vnd.pypi.simple.v1+html, text/html;q=0.9")
+	if request.Protocol == ProtocolPyPI || request.Protocol == ProtocolNuGet {
+		accept := "application/vnd.pypi.simple.v1+html, text/html;q=0.9"
+		if request.Protocol == ProtocolNuGet {
+			accept = "application/json"
+		}
+		httpRequest.Header.Set("Accept", accept)
 		credentials := base64.StdEncoding.EncodeToString([]byte("__token__:" + request.Token))
 		httpRequest.Header.Set("Authorization", "Basic "+credentials)
 		if request.Token != "" {
@@ -134,7 +141,7 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 		result.Fingerprint = hexFingerprint(key)
 	case response.StatusCode == http.StatusOK:
 		result.Outcome = ProbeAccepted
-		if request.Protocol != ProtocolPyPI {
+		if request.Protocol == ProtocolNpm {
 			var payload struct {
 				Username string `json:"username"`
 			}
@@ -201,6 +208,10 @@ func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source
 			summary += fmt.Sprintf(" The Feed's public key has fingerprint %s.", result.Fingerprint)
 			remediation = "No action needed. Before you pass the fingerprint to --fetch-public-key, compare it with the one PackageMaze shows for the Feed."
 		}
+		if protocol == ProtocolNuGet {
+			summary = fmt.Sprintf("PackageMaze accepts %s for Feed %s (%s answered HTTP 200).", source.Label(), feed.Slug(), target)
+			remediation = "No action needed. That address also accepts a Token that can only publish, so if a restore is refused, check that the Token has Read access."
+		}
 		return check("read_token_ready", StatusPass, summary, remediation).forFeed(feed)
 	case ProbeTokenRejected:
 		return check(
@@ -221,7 +232,7 @@ func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source
 			"feed_not_found",
 			StatusFail,
 			fmt.Sprintf("No %s Feed answers at %s (HTTP 404).", protocolLabel(protocol), target),
-			fmt.Sprintf("Check the Organization and Feed names against PackageMaze. npm clients use the Feed Base URL %s; pip, uv, and Poetry use %s. See %s", feed.BaseURL, feed.SimpleURL(), DocsFixAFailingInstall),
+			fmt.Sprintf("Check the Organization and Feed names against PackageMaze. npm clients use the Feed Base URL %s; pip, uv, and Poetry use %s; NuGet clients use %s. See %s", feed.BaseURL, feed.SimpleURL(), feed.NuGetServiceIndexURL(), DocsFixAFailingInstall),
 		).forFeed(feed)
 	case ProbeThrottled:
 		return check(

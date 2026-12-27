@@ -720,8 +720,9 @@ It reads the committed package-client configuration in the directory and its
 parents up to the repository root: `.npmrc`, `.yarnrc.yml`, `bunfig.toml`,
 `pnpm-workspace.yaml`, `package.json` (`publishConfig`), `requirements*.txt`,
 `pip.conf`, `pyproject.toml` (uv, Poetry, PDM), `uv.toml`, `Pipfile`,
-`mix.exs`, `mix.lock`, `rebar.config`, and `.github/workflows/*.yml` steps that
-use `packagemaze/setup-maze` or Hex settings. It also reads index variables such
+`mix.exs`, `mix.lock`, `rebar.config`, `NuGet.Config` and MSBuild project files,
+and `.github/workflows/*.yml` steps that use
+`packagemaze/setup-maze` or Hex settings. It also reads index variables such
 as `PIP_INDEX_URL` and `NPM_CONFIG_REGISTRY`, and in a Hex project the `HEX_`
 variables. From those it says which Feed the repository points at, or that none does.
 
@@ -731,7 +732,7 @@ checks are Feed Doctor's vocabulary applied locally:
 
 - the URL shape each client needs: the Feed Base URL with its trailing slash
   for npm clients, the `/simple/` URL for pip, uv, Poetry, and PDM, the
-  `/legacy/` URL for publishing;
+  `/legacy/` URL for publishing, `/v3/index.json` for NuGet clients;
 - PackageMaze as the only index, with no `--extra-index-url`, supplemental
   Poetry source, non-default uv index, or scope routed elsewhere;
 - committed credentials, including the pnpm case where a committed
@@ -748,7 +749,8 @@ With a Token set, the command makes one read-only request per configured Feed,
 exactly as that Feed's package client would: `GET <Feed Base URL>-/whoami` with
 the Token as a Bearer credential for npm Feeds, `GET <Feed Base URL>simple/`
 with `__token__` Basic credentials for PyPI Feeds, `GET <Feed Base URL>public_key`
-with the Token as the whole `Authorization` value for Hex Feeds. The answer proves the Token
+with the Token as the whole `Authorization` value for Hex Feeds, `GET <Feed Base
+URL>v3/index.json` with `__token__` Basic credentials for NuGet Feeds. The answer proves the Token
 is accepted for reads (`read_token_ready`), rejected
 (`read_token_rejected`), paused (`read_token_paused`), or that no Feed answers
 at that address (`feed_not_found`). A refusal does not say whether the
@@ -758,6 +760,11 @@ member's own Token is paused until that member signs in through the
 Organization's identity provider once, and the report gives PackageMaze's own
 sentence saying so, on one line, with any Token value redacted. `--offline` skips the request
 and reads no saved profile unless `--profile` names one.
+
+With `--feed` and no client file that tells the Artifact Protocol, the command
+asks as each package client in turn until one is answered. It stops at the first
+refusal, except that a Hex Feed refuses a PyPI client, so it still asks as a Hex
+client after that one.
 
 ### Hex projects
 
@@ -792,6 +799,33 @@ report never says where a locked package came from. Repositories saved with
 When the Token is accepted, the report gives the `SHA256:` fingerprint of the
 Feed's public key, in the form `--fetch-public-key` expects.
 
+### .NET projects
+
+`maze doctor` reads every `NuGet.Config` from the repository root down to the
+directory, as NuGet merges them, and `Directory.Build.props`,
+`Directory.Build.targets`, `Directory.Packages.props`, and the C#, F#, and
+Visual Basic projects in the directory or in its `.sln` and `.slnx` files. It
+checks:
+
+- the package source: `<feed>/v3/index.json` over `https`;
+- where else packages can come from: a second source, `RestoreSources` or
+  `RestoreAdditionalProjectSources` in a project, or your user-level sources when
+  the file has neither `<clear />` nor a `packageSourceMapping`. Either of the
+  two keeps user-level sources out. A folder used as a source is not reported;
+- secrets in `packageSourceCredentials` and `apikeys`. A reference such as
+  `%MAZE_TOKEN%` is correct and is not reported;
+- `allowInsecureConnections` and `disableTLSCertificateValidation`, reported as
+  `insecure_connection_allowed`;
+- `signatureValidationMode` set to `require`, reported as
+  `signature_validation_blocks_packages`: NuGet then refuses unsigned packages,
+  and signed ones whose signer is not listed in `trustedSigners`.
+
+MSBuild files are programs and are never run: only literal values are read, and
+the report lists computed ones under `not_checked`.
+
+A NuGet Feed's service index also answers a Token that can only publish, so
+`read_token_ready` for a NuGet Feed does not prove Read access.
+
 Security notes specific to `maze doctor`:
 
 - It never writes a file and never prints a Token value. URLs are printed
@@ -801,7 +835,8 @@ Security notes specific to `maze doctor`:
   stacks). A URL on any other host is reported as not PackageMaze and is never
   requested.
 - It does not read user-level client configuration (`~/.npmrc`, pip or uv
-  credentials, Poetry's auth store, `~/.hex/hex.config`); the report lists that
+  credentials, Poetry's auth store, `~/.hex/hex.config`, the user's
+  `NuGet.Config`); the report lists that
   under `not_checked`.
 
 ## GitHub Actions

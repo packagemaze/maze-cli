@@ -100,5 +100,19 @@ func workflowJobProtocol(steps []any) ArtifactProtocol {
 			return ProtocolPyPI
 		}
 	}
+	if !workflowJobRunsHex(steps) && workflowJobRunsNuGet(steps) {
+		return ProtocolNuGet
+	}
 	return ProtocolUnknown
+}
+
+func workflowJobRunsNuGet(steps []any) bool {
+	for _, stepValue := range steps {
+		step := asMap(stepValue)
+		text := strings.ToLower(asString(step["uses"]) + "\n" + asString(step["run"]))
+		if strings.Contains(text, "setup-dotnet") || strings.Contains(text, "setup-nuget") || strings.Contains(text, "dotnet ") || strings.Contains(text, "nuget ") || strings.Contains(text, "msbuild ") {
+			return true
+		}
+	}
+	return false
 }
