@@ -17,6 +17,7 @@ import (
 	"github.com/packagemaze/maze-cli/internal/clientconfig"
 	"github.com/packagemaze/maze-cli/internal/clientconfig/hex"
 	"github.com/packagemaze/maze-cli/internal/clientconfig/npm"
+	"github.com/packagemaze/maze-cli/internal/clientconfig/nuget"
 	"github.com/packagemaze/maze-cli/internal/clientconfig/pypi"
 	"github.com/packagemaze/maze-cli/internal/hexrepo"
 	"github.com/packagemaze/maze-cli/internal/output"
@@ -27,9 +28,10 @@ import (
 // configuration for each supported Artifact Protocol.
 func packageClientContributors(hexPublicKey hexrepo.PublicKeySource) clientconfig.Registry {
 	return clientconfig.Registry{
-		"hex":  hex.Contributor(hexPublicKey),
-		"npm":  npm.Contribute,
-		"pypi": pypi.Contribute,
+		"hex":   hex.Contributor(hexPublicKey),
+		"npm":   npm.Contribute,
+		"nuget": nuget.Contribute,
+		"pypi":  pypi.Contribute,
 	}
 }
 
@@ -85,11 +87,13 @@ func newAuthExecCommand(deps auth.Dependencies, execDeps execDependencies) *cobr
 		Long: "Exchange the job's identity token for a PackageMaze Token exactly as exchange-oidc does, then run the command with temporary package-client configuration for each Feed the Token was granted for, and remove it when the command ends.\n\n" +
 			"npm Feeds: a private npm user config (NPM_CONFIG_USERCONFIG, read by npm and pnpm) with the first Feed as the registry and a Feed-URL-scoped credential for each, plus Corepack's registry and token variables for the first Feed (Yarn Berry reads MAZE_TOKEN from the project's .yarnrc.yml). " +
 			"PyPI Feeds: PIP_INDEX_URL and UV_DEFAULT_INDEX for the first Feed, PIP_EXTRA_INDEX_URL and UV_INDEX for the others. " +
-			"One Hex Feed: private Hex and Rebar3 configuration (HEX_HOME, REBAR_GLOBAL_CONFIG_DIR, REBAR_CACHE_DIR) with the Feed's public key, and the Feed in place of hexpm. The Token is in MAZE_TOKEN.\n\n" +
+			"One Hex Feed: private Hex and Rebar3 configuration (HEX_HOME, REBAR_GLOBAL_CONFIG_DIR, REBAR_CACHE_DIR) with the Feed's public key, and the Feed in place of hexpm. " +
+			"NuGet Feeds: a private NuGet.Config with the Feeds as the only package sources, which every MSBuild restore reads through RestoreConfigFile, plus NuGetPackageSourceCredentials_packagemaze and NUGET_API_KEY. The Token is in MAZE_TOKEN.\n\n" +
 			"The Token is never printed, passed as an argument, or written to a file. maze exits with the command's exit status.",
 		Example: "  maze auth exec --feed your-org/npm --purpose install -- npm ci\n" +
 			"  maze auth exec --feed your-org/npm --feed your-org/pypi --purpose install -- make install\n" +
 			"  maze auth exec --feed your-org/hex --purpose install -- mix deps.get\n" +
+			"  maze auth exec --feed your-org/nuget --purpose install -- dotnet restore\n" +
 			"  your-platform-token-command | maze auth exec --identity-token-stdin --feed your-org/pypi --purpose install -- uv sync",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := refuseOutputFlags(cmd); err != nil {
