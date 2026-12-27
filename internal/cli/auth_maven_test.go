@@ -1,0 +1,103 @@
+package cli
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/packagemaze/maze-cli/internal/auth"
+)
+
+const mavenFeedResponse = `{"artifact_protocol":"maven","build_number":7,"build_url":"https://www.packagemaze.com/acme/builds/7","expires_at":"2026-11-10T10:00:00Z","feed":"acme/jvm","feed_base_url":"https://pkg.packagemaze.com/acme/jvm","purpose":"install","scopes":["read"],"token":"` + execToken + `","token_type":"Bearer"}`
+
+func TestAuthExecConfiguresAMavenFeedAndCleansUp(t *testing.T) {
+	h := newExecHarness(t, mavenFeedResponse)
+	h.inherited = []string{"MAVEN_ARGS=-T 4", "COURSIER_CREDENTIALS=other.example user:secret"}
+	h.inspect = func(env map[string]string) {
+		if !strings.HasSuffix(env["MAVEN_ARGS"], " -T 4") {
+			t.Errorf("MAVEN_ARGS = %s", env["MAVEN_ARGS"])
+		}
+		settings := strings.Fields(env["MAVEN_ARGS"])[1]
+		address, err := url.Parse(env["COURSIER_CREDENTIALS"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		credentials := address.Path
+		if runtime.GOOS == "windows" {
+			credentials = strings.TrimPrefix(credentials, "/")
+		}
+		for path, holdsToken := range map[string]bool{settings: false, credentials: true, env["COURSIER_MIRRORS"]: false} {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("a file does not exist while the command runs: %v", err)
+			}
+			if strings.Contains(string(content), execToken) != holdsToken {
+				t.Errorf("%s = %s", path, content)
+			}
+			if runtime.GOOS != "windows" && (fileMode(t, path) != 0o600 || fileMode(t, filepath.Dir(path)) != 0o700) {
+				t.Errorf("%s: file %v, dir %v", path, fileMode(t, path), fileMode(t, filepath.Dir(path)))
+			}
+		}
+	}
+	stdout, stderr, err := h.execute("--feed", "acme/jvm", "--purpose", "install", "--verbose", "--", "mvn", "verify")
+	if err != nil {
+		t.Fatalf("err = %v\nstderr: %s", err, stderr)
+	}
+	if h.child.env["MAZE_TOKEN"] != execToken || h.child.env["COURSIER_REPOSITORIES"] != "https://pkg.packagemaze.com/acme/jvm" {
+		t.Errorf("env = %v", h.child.env)
+	}
+	argv := append([]string{h.child.spec.Path}, h.child.spec.Args...)
+	if strings.Join(argv, " ") != "mvn verify" || stdout != "" || strings.Contains(stderr, execToken) || !strings.Contains(stderr, "MAVEN_ARGS") {
+		t.Errorf("argv = %v, stdout = %q, stderr = %q", argv, stdout, stderr)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthExecRefusesToRunMavenInsecurely(t *testing.T) {
+	for _, test := range []struct {
+		feedURL string
+		args    []string
+		want    string
+	}{
+		{"http://pkg.packagemaze.com/acme/jvm", []string{"mvn", "verify"}, "must use https"},
+		{"https://pkg.packagemaze.com/acme/jvm", []string{"mvn", "-Dmaven.wagon.http.ssl.insecure=true", "verify"}, "maven.wagon.http.ssl.insecure"},
+		{"https://pkg.packagemaze.com/acme/jvm", []string{"sh", "-c", "mvn -Daether.transport.https.securityMode=insecure"}, "aether.transport.https.securityMode"},
+	} {
+		h := newExecHarness(t, strings.Replace(mavenFeedResponse, "https://pkg.packagemaze.com/acme/jvm", test.feedURL, 1))
+		_, _, err := h.execute(append([]string{"--feed", "acme/jvm", "--purpose", "install", "--"}, test.args...)...)
+		if err == nil || !strings.Contains(err.Error(), test.want) || h.child != nil {
+			t.Errorf("%v: err = %v, ran = %v", test.args, err, h.child != nil)
+		}
+		if entries, err := os.ReadDir(h.root); err != nil || len(entries) != 0 {
+			t.Errorf("%v: left %v, err = %v", test.args, entries, err)
+		}
+	}
+}
+
+func TestAuthDockerBundleCreatesAMavenBundle(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(writer, mavenFeedResponse)
+	}))
+	defer server.Close()
+	command := NewRootCommand(auth.Dependencies{
+		HTTPClient: server.Client(),
+		Env:        mapLookup(map[string]string{"MAZE_OIDC_TOKEN": "platform-identity"}),
+	})
+	var stdout, stderr bytes.Buffer
+	command.SetOut(&stdout)
+	command.SetErr(&stderr)
+	command.SetArgs([]string{"auth", "docker-bundle", "--api-url", server.URL, "--allow-insecure-localhost", "--feed", "acme/jvm", "--output-dir", t.TempDir(), "--verbose"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), `"secret_id": "packagemaze_maven"`) || strings.Contains(stdout.String()+stderr.String(), execToken) {
+		t.Errorf("stdout = %s\nstderr = %s", &stdout, &stderr)
+	}
+}

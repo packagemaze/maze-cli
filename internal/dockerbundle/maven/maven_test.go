@@ -1,0 +1,114 @@
+package maven
+
+import (
+	"errors"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/packagemaze/maze-cli/internal/dockerbundle"
+)
+
+const token = "pm_test_maven_token-1"
+
+func render(t *testing.T, feedURL string) (string, error) {
+	t.Helper()
+	baseURL, err := url.Parse(feedURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Render(dockerbundle.Request{
+		Feed:  dockerbundle.Feed{Reference: "acme/jvm", BaseURL: baseURL, Protocol: "maven"},
+		Token: token,
+	})
+}
+
+// runScript sources the rendered script and then runs commands, as a
+// Dockerfile RUN step does, with TMPDIR under the returned directory.
+func runScript(t *testing.T, mavenArgs string, commands string) (string, string, error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the bundle runs in a Linux image's sh")
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	script, err := render(t, "https://pkg.packagemaze.com/acme/jvm/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret")
+	temporary := filepath.Join(dir, "tmp")
+	if err := errors.Join(os.WriteFile(secret, []byte(script), 0o600), os.Mkdir(temporary, 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(shell, "-c", ". "+dockerbundle.ShellQuote(secret)+" && "+commands)
+	command.Dir = dir
+	command.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + temporary, "MAVEN_ARGS=" + mavenArgs}
+	output, err := command.CombinedOutput()
+	return string(output), temporary, err
+}
+
+func assertEmpty(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("left in the temporary directory: %v, err = %v", entries, err)
+	}
+}
+
+func TestScriptWritesPrivateConfigurationAndRemovesIt(t *testing.T) {
+	output, temporary, err := runScript(t, "-T 4", `
+set -- $MAVEN_ARGS
+echo "FIRST=$1 LAST=$(echo "$MAVEN_ARGS" | rev | cut -c1-4 | rev)"
+cat "$2" "$COURSIER_CREDENTIALS" "$COURSIER_MIRRORS"
+echo "MODES=$(ls -l "$2" "$COURSIER_CREDENTIALS" "$COURSIER_MIRRORS" | cut -c1-10 | tr '\n' ' ')"
+echo "ENV=$MAZE_TOKEN $COURSIER_REPOSITORIES"
+echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 basename)"`)
+	if err != nil {
+		t.Fatalf("script failed: %v\n%s", err, output)
+	}
+	for _, want := range []string{
+		"FIRST=-s LAST=-T 4\n",
+		"<password>${env.MAZE_TOKEN}</password>",
+		"packagemaze.password=" + token + "\n",
+		"packagemaze.to=https://pkg.packagemaze.com/acme/jvm\n",
+		"MODES=-rw------- -rw------- -rw------- \n",
+		"ENV=" + token + " https://pkg.packagemaze.com/acme/jvm\n",
+		"HOLDING=credentials.properties\n",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("output is missing %q:\n%s", want, output)
+		}
+	}
+	assertEmpty(t, temporary)
+}
+
+func TestScriptStopsWhenTheImageTurnsOffTheCertificateCheck(t *testing.T) {
+	output, temporary, err := runScript(t, "-Daether.connector.https.securityMode=insecure", "echo RAN")
+	if err == nil || strings.Contains(output, "RAN") || !strings.Contains(output, "certificate") {
+		t.Errorf("err = %v, output = %s", err, output)
+	}
+	assertEmpty(t, temporary)
+}
+
+func TestScriptRemovesConfigurationWhenTheWrappedCommandFails(t *testing.T) {
+	output, temporary, err := runScript(t, "", `test -f "$COURSIER_CREDENTIALS" && exit 7`)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 7 {
+		t.Fatalf("exit = %v, want the command's status 7\n%s", err, output)
+	}
+	assertEmpty(t, temporary)
+}
+
+func TestRenderRefusesAnotherFeedURL(t *testing.T) {
+	if script, err := render(t, "https://pkg.packagemaze.com/acme/jvm/maven2"); err == nil || script != "" {
+		t.Fatalf("script = %q, err = %v", script, err)
+	}
+}
