@@ -18,6 +18,8 @@ import (
 type Invocation struct {
 	// Command is the program and its arguments.
 	Command []string
+	// Purpose is the purpose the Token was requested for.
+	Purpose string
 	// LookupEnv reads the environment the command inherits.
 	LookupEnv func(name string) (string, bool)
 	// MavenVersion reads the version of the Maven a command starts, or
@@ -82,6 +84,7 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 		}
 		inheritedSbtOpts, _ := invocation.LookupEnv(mavenrepo.SbtOptsEnv)
 		arguments, notices := gradle(invocation, initScript, request.Feeds[0].Reference)
+		notices = append(notices, publishNotice(invocation)...)
 		return clientconfig.Contribution{Arguments: arguments, Notices: notices, Set: []clientconfig.Var{
 			{Name: mavenrepo.MavenArgsEnv, Value: strings.TrimSpace(mavenrepo.MavenArgs(quoted) + " " + inherited)},
 			{Name: mavenrepo.CoursierRepositoryEnv, Value: repository},
@@ -114,6 +117,20 @@ func gradle(invocation Invocation, initScript string, feed string) (arguments []
 		notices = []string{`Gradle calls inside this command need --init-script "$` + mavenrepo.GradleInitScriptEnv + `" to use Feed ` + feed + "."}
 	}
 	return nil, notices
+}
+
+// publishNotice says that a Maven or Gradle command cannot download with a
+// publish Token. sbt gets none: its publish step runs this way after a compile
+// step, and the two cannot be told apart.
+func publishNotice(invocation Invocation) []string {
+	if invocation.Purpose != "publish" || len(invocation.Command) == 0 {
+		return nil
+	}
+	client := map[string]string{"mvn": "Maven", "mvnw": "Maven", "gradle": "Gradle", "gradlew": "Gradle"}[commandName(invocation.Command[0])]
+	if client == "" {
+		return nil
+	}
+	return []string{"a Token with --purpose publish cannot download packages, so " + client + " stops if a plugin or dependency is missing. To download and publish in one command, use --purpose install and put the publish Token in " + mavenrepo.PublishTokenEnv + "."}
 }
 
 func checkVersion(invocation Invocation) error {

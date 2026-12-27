@@ -177,6 +177,7 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 	inherited := execDeps.Environ()
 	contributors := packageClientContributors(hexPublicKey, maven.Invocation{
 		Command:      argv,
+		Purpose:      resolved.Purpose,
 		LookupEnv:    func(name string) (string, bool) { return lookupEntry(inherited, name) },
 		MavenVersion: execDeps.MavenVersion,
 		FileExists:   execDeps.FileExists,

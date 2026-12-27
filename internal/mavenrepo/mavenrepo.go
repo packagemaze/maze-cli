@@ -30,6 +30,10 @@ import (
 const (
 	// TokenEnv is the variable the Maven settings refer to.
 	TokenEnv = endpoint.DefaultTokenEnv
+	// PublishTokenEnv is where the person puts a second Token, for publishing.
+	// One command downloads and publishes, and no Token may do both. maze only
+	// refers to the variable.
+	PublishTokenEnv = "MAZE_PUBLISH_TOKEN"
 
 	MavenArgsEnv           = "MAVEN_ARGS"
 	CoursierRepositoryEnv  = "COURSIER_REPOSITORIES"
@@ -41,7 +45,9 @@ const (
 	CoursierMirrorsFile     = "mirror.properties"
 
 	repositoryID = "packagemaze"
-	username     = "__token__"
+	// publishID is the repository ID of a deployment to the Feed.
+	publishID = "packagemaze-publish"
+	username  = "__token__"
 )
 
 // centralURLs are the addresses clients know Maven Central by.
@@ -59,8 +65,8 @@ func RepositoryURL(feedURL *url.URL) (string, error) {
 }
 
 // Settings is Maven's settings file. The mirror sends every repository a
-// project, a plugin, or Maven itself names to the Feed. A deployment uses the
-// server entry when its repository has the id packagemaze.
+// project, a plugin, or Maven itself names to the Feed, with the first server
+// entry. The second is for a deployment, whose repository has its ID.
 func Settings(repository string) string {
 	var address strings.Builder
 	// A strings.Builder does not fail to write.
@@ -79,6 +85,11 @@ func Settings(repository string) string {
       <id>` + repositoryID + `</id>
       <username>` + username + `</username>
       <password>${env.` + TokenEnv + `}</password>
+    </server>
+    <server>
+      <id>` + publishID + `</id>
+      <username>` + username + `</username>
+      <password>${env.` + PublishTokenEnv + `}</password>
     </server>
   </servers>
 </settings>

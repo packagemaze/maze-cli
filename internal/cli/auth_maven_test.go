@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -77,6 +78,38 @@ func TestAuthExecAddsTheInitScriptToAGradleCommand(t *testing.T) {
 	}
 	if stderr != "" || strings.Contains(strings.Join(args, " "), execToken) {
 		t.Errorf("stderr = %q, args = %v", stderr, args)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthExecLeavesThePublishTokenToTheCommand(t *testing.T) {
+	const publishToken = "maze_ci_publish_secret"
+	h := newExecHarness(t, mavenFeedResponse)
+	h.inherited = []string{"MAZE_PUBLISH_TOKEN=" + publishToken}
+	h.inspect = func(map[string]string) {
+		err := filepath.WalkDir(h.root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			content, err := os.ReadFile(path)
+			if strings.Contains(string(content), publishToken) {
+				t.Errorf("%s holds the publish Token", path)
+			}
+			return err
+		})
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	stdout, stderr, err := h.execute("--feed", "acme/jvm", "--purpose", "install", "--verbose", "--", "mvn", "deploy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.child.env["MAZE_PUBLISH_TOKEN"] != publishToken || h.child.env["MAZE_TOKEN"] != execToken {
+		t.Errorf("env = %v", h.child.env)
+	}
+	if strings.Contains(stdout+stderr+strings.Join(h.child.spec.Args, " "), publishToken) {
+		t.Errorf("the publish Token is shown: stdout = %q, stderr = %q, args = %v", stdout, stderr, h.child.spec.Args)
 	}
 	h.assertWorkspaceRemoved()
 }

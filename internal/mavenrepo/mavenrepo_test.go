@@ -43,13 +43,16 @@ func TestSettingsMirrorEveryRepositoryAndReferToTheToken(t *testing.T) {
 	if err := xml.Unmarshal([]byte(Settings("https://pkg.packagemaze.com/acme/jvm")), &parsed); err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.Mirrors) != 1 || len(parsed.Servers) != 1 {
+	if len(parsed.Mirrors) != 1 || len(parsed.Servers) != 2 {
 		t.Fatalf("settings = %+v", parsed)
 	}
 	mirror, server := parsed.Mirrors[0], parsed.Servers[0]
 	if mirror.MirrorOf != "*" || mirror.URL != "https://pkg.packagemaze.com/acme/jvm" || mirror.ID != "packagemaze" ||
 		server.ID != mirror.ID || server.Username != "__token__" || server.Password != "${env.MAZE_TOKEN}" {
 		t.Errorf("settings = %+v", parsed)
+	}
+	if publish := parsed.Servers[1]; publish.ID != "packagemaze-publish" || publish.Username != "__token__" || publish.Password != "${env.MAZE_PUBLISH_TOKEN}" {
+		t.Errorf("publish server = %+v", publish)
 	}
 }
 

@@ -151,6 +151,34 @@ func TestContributorGivesGradleItsInitScript(t *testing.T) {
 	}
 }
 
+func TestContributorSaysThatAPublishTokenCannotDownload(t *testing.T) {
+	for _, test := range []struct {
+		purpose string
+		command string
+		client  string
+	}{
+		{"publish", "mvn", "Maven"},
+		{"publish", filepath.Join("app", "mvnw"), "Maven"},
+		{"publish", "gradle", "Gradle"},
+		{"publish", "gradlew.bat", "Gradle"},
+		{"publish", "sbt", ""},
+		{"publish", "make", ""},
+		{"install", "mvn", ""},
+		{"docker-build", "gradle", ""},
+	} {
+		source := invocation("", "", test.command, "publish")
+		source.Purpose = test.purpose
+		contribution, err := Contributor(source)(clientconfig.Request{Feeds: []clientconfig.Feed{mavenFeed(t, "acme/jvm")}, Token: token, Files: recordedFiles{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		notices := strings.Join(contribution.Notices, "\n")
+		if (notices != "") != (test.client != "") || !strings.Contains(notices, test.client) {
+			t.Errorf("%s %s: notices = %q", test.purpose, test.command, notices)
+		}
+	}
+}
+
 func TestQuoteForScript(t *testing.T) {
 	if got, err := quoteForScript(`C:\Users\Jo Doe\settings.xml`, true); err != nil || got != `"C:\Users\Jo Doe\settings.xml"` {
 		t.Errorf("windows: %q, %v", got, err)

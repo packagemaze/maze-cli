@@ -545,9 +545,21 @@ with the fourth:
 export MAVEN_OPTS="-Dhttps.proxyHost=<host> -Dhttps.proxyPort=<port> -Daether.connector.http.useSystemProperties=true -Daether.transport.apache.useSystemProperties=true"
 ```
 
-To publish, use the repository ID `packagemaze` and the Feed URL, for example
-with `-DaltDeploymentRepository=packagemaze::https://pkg.packagemaze.com/<organization>/<feed>`
-and `--purpose publish`. A repository with another ID gets no credential.
+Publishing takes two Tokens, because `mvn deploy` and `gradle publish` also
+download plugins and dependencies, and a publish Token cannot download. Put the
+publish Token in `MAZE_PUBLISH_TOKEN` and run the command with an install Token:
+
+```sh
+MAZE_PUBLISH_TOKEN="$(maze auth exchange-oidc --feed <organization>/<feed> --purpose publish)"
+export MAZE_PUBLISH_TOKEN
+maze auth exec --feed <organization>/<feed> --purpose install -- \
+  mvn deploy -DaltDeploymentRepository=packagemaze-publish::https://pkg.packagemaze.com/<organization>/<feed>
+```
+
+The private `settings.xml` gives `MAZE_PUBLISH_TOKEN` to the repository ID
+`packagemaze-publish`, which you can also use in `distributionManagement`. A
+repository with an ID of your own gets no credential. Each exchange needs a
+fresh identity token.
 
 `maze` refuses a command, and a `MAVEN_ARGS`, that turns off Maven's certificate
 check, such as `-Dmaven.wagon.http.ssl.insecure=true`. In Maven 4 the check can
@@ -575,7 +587,8 @@ settings name to the Feed, `gradlePluginPortal()` included. It leaves alone:
 - Ivy repositories, such as the one a Node.js plugin downloads Node from. Gradle
   asks them directly, without the Token, and the script names each host.
 - Publishing repositories. To publish to the Feed, name it in the build with
-  `credentials { username = "__token__"; password = System.getenv("MAZE_TOKEN") }`.
+  `credentials { username = "__token__"; password = System.getenv("MAZE_PUBLISH_TOKEN") }`
+  and run `gradle publish` with the two Tokens, as for Maven above.
 
 A repository that signs in with an HTTP header stops the build. `gradlew`
 downloads Gradle itself from the address in `gradle-wrapper.properties`. The
@@ -584,6 +597,13 @@ ended; on a machine that you share or reuse, pass `--no-daemon`.
 
 sbt uses only the Feed: the project's `resolvers` do not apply. To publish, set
 `publishTo := Some("packagemaze" at "https://pkg.packagemaze.com/<organization>/<feed>")`.
+sbt keeps one credential for a host, so download first and then publish, on the
+same machine:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose install -- sbt compile
+maze auth exec --feed <organization>/<feed> --purpose publish -- sbt publish
+```
 
 Coursier still uses a repository that you add with `-r`. A command takes one
 Maven Feed; it can be combined with Feeds of other Artifact Protocols.
