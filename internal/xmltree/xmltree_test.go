@@ -1,4 +1,4 @@
-package nugetxml
+package xmltree
 
 import (
 	"encoding/binary"

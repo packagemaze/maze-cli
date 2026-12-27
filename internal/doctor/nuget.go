@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/packagemaze/maze-cli/internal/nugetxml"
 	"github.com/packagemaze/maze-cli/internal/servertext"
+	"github.com/packagemaze/maze-cli/internal/xmltree"
 )
 
 const (
@@ -59,7 +59,7 @@ func scanNuGet(p *project, domain packageClientDomain) reading {
 		if !ok {
 			continue
 		}
-		root, err := nugetxml.Parse([]byte(file.content))
+		root, err := xmltree.Parse([]byte(file.content))
 		if err != nil {
 			p.notes = append(p.notes, NotChecked{Check: nugetNotReadCheckName, Reason: fmt.Sprintf("%s is not valid XML, so its package sources were not read.", servertext.Line(file.path))})
 			continue
@@ -94,22 +94,22 @@ func (p *project) nugetConfigIn(dir string) (projectFile, bool) {
 	return projectFile{}, false
 }
 
-func isNuGetClear(node *nugetxml.Node) bool {
+func isNuGetClear(node *xmltree.Node) bool {
 	return strings.EqualFold(node.Name, "clear")
 }
 
-func isNuGetAdd(node *nugetxml.Node) bool {
+func isNuGetAdd(node *xmltree.Node) bool {
 	return strings.EqualFold(node.Name, "add")
 }
 
-func nugetSection(root *nugetxml.Node, name string) []*nugetxml.Node {
+func nugetSection(root *xmltree.Node, name string) []*xmltree.Node {
 	if section := root.Child(name); section != nil {
 		return section.Children
 	}
 	return nil
 }
 
-func (c *nugetConfig) apply(file string, root *nugetxml.Node) {
+func (c *nugetConfig) apply(file string, root *xmltree.Node) {
 	for _, item := range nugetSection(root, "packageSources") {
 		switch {
 		case isNuGetClear(item):
@@ -171,7 +171,7 @@ func (c *nugetConfig) apply(file string, root *nugetxml.Node) {
 
 // nugetSecretChecks reports a secret in any committed file, whether or not a
 // nearer file overrides it. A value that is one %NAME% reference holds none.
-func nugetSecretChecks(file string, root *nugetxml.Node) []Check {
+func nugetSecretChecks(file string, root *xmltree.Node) []Check {
 	var checks []Check
 	secret := func(setting string, value string) {
 		value = strings.TrimSpace(value)
@@ -344,12 +344,12 @@ func (r *reading) nugetProjects(p *project, domain packageClientDomain, config *
 	type addition struct{ file, property, url string }
 	var others []addition
 	for _, file := range p.msbuildFiles() {
-		root, err := nugetxml.Parse([]byte(file.content))
+		root, err := xmltree.Parse([]byte(file.content))
 		if err != nil {
 			p.notes = append(p.notes, NotChecked{Check: nugetNotReadCheckName, Reason: fmt.Sprintf("%s is not valid XML, so its package source settings were not read.", servertext.Line(file.path))})
 			continue
 		}
-		root.Walk(func(node *nugetxml.Node) {
+		root.Walk(func(node *xmltree.Node) {
 			property := node.Name
 			if strings.EqualFold(property, "RestoreConfigFile") {
 				p.notes = append(p.notes, NotChecked{Check: nugetNotReadCheckName, Reason: fmt.Sprintf("%s sets RestoreConfigFile, so a restore reads that file in place of the NuGet.Config files here. It was not read.", servertext.Line(file.path))})
@@ -449,11 +449,11 @@ func (p *project) msbuildFiles() []projectFile {
 func solutionProjects(solution projectFile) []string {
 	var projects []string
 	if strings.EqualFold(path.Ext(solution.path), ".slnx") {
-		root, err := nugetxml.Parse([]byte(solution.content))
+		root, err := xmltree.Parse([]byte(solution.content))
 		if err != nil {
 			return nil
 		}
-		root.Walk(func(node *nugetxml.Node) {
+		root.Walk(func(node *xmltree.Node) {
 			if node.Name == "Project" {
 				projects = append(projects, node.Attributes["Path"])
 			}

@@ -125,8 +125,8 @@ type ResolvedConfig struct {
 type ArtifactFact struct {
 	ContentType string `json:"content_type"`
 	Filename    string `json:"filename"`
-	// PackageName and PackageVersion are set for .NET packages, whose file name
-	// does not always tell the two apart.
+	// PackageName and PackageVersion are set for .NET packages and Maven
+	// releases, whose file names do not always tell the two apart.
 	PackageName    string `json:"package_name,omitempty"`
 	PackageVersion string `json:"package_version,omitempty"`
 	SHA256         string `json:"sha256"`
@@ -365,19 +365,7 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	if reporter == nil {
 		reporter = io.Discard
 	}
-	nugetPackages, err := selectNuGetPackages(paths, reporter)
-	if err != nil {
-		return Result{}, ResolvedConfig{}, err
-	}
-	var facts []ArtifactFact
-	if len(nugetPackages) > 0 {
-		if len(nugetPackages) > 1 && publishHints(resolved) != nil {
-			return Result{}, ResolvedConfig{}, fmt.Errorf("--package and --version describe one package, and the command names %d", len(nugetPackages))
-		}
-		facts, err = nugetFacts(nugetPackages)
-	} else {
-		facts, err = fileFacts(paths)
-	}
+	batches, paths, facts, err := planPublish(resolved, paths, reporter)
 	if err != nil {
 		return Result{}, ResolvedConfig{}, err
 	}
@@ -399,8 +387,8 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	}
 	run := sessionRun{client: client, deps: deps, pace: pace, progress: progress, reporter: reporter, resolved: resolved, uploader: uploader}
 	var result Result
-	if len(nugetPackages) > 0 {
-		result, err = publishNuGetPackages(ctx, run, nugetPackages, facts)
+	if len(batches) > 0 {
+		result, err = run.publishBatches(ctx, batches)
 	} else {
 		result, err = run.publish(ctx, client, paths, facts)
 	}
@@ -408,6 +396,44 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 		return result, ResolvedConfig{}, err
 	}
 	return result, resolved, err
+}
+
+// planPublish checks what the command names before anything is sent. It returns
+// batches when PackageMaze needs more than one plain Publish Session or a
+// release consists of several files, and otherwise the files of one session.
+func planPublish(resolved ResolvedConfig, paths []string, reporter io.Writer) ([]batch, []string, []ArtifactFact, error) {
+	for _, path := range paths {
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			continue
+		}
+		if len(paths) > 1 {
+			return nil, nil, nil, fmt.Errorf("publish path %s is a directory; a Maven repository folder has to be the only path", servertext.Line(path))
+		}
+		if publishHints(resolved) != nil {
+			return nil, nil, nil, fmt.Errorf("--package and --version do not apply to a Maven repository folder, which names its own releases")
+		}
+		batches, err := mavenBatches(path, reporter)
+		return batches, nil, nil, err
+	}
+	packages, err := selectNuGetPackages(paths, reporter)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(packages) == 0 {
+		facts, err := fileFacts(paths)
+		return nil, paths, facts, err
+	}
+	if len(packages) > 1 && publishHints(resolved) != nil {
+		return nil, nil, nil, fmt.Errorf("--package and --version describe one package, and the command names %d", len(packages))
+	}
+	facts, err := nugetFacts(packages)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(packages) == 1 {
+		return nil, packages, facts, nil
+	}
+	return nugetBatches(packages, facts), nil, nil, nil
 }
 
 // sessionRun is what every Publish Session of one command shares.
@@ -575,6 +601,15 @@ func artifactLabel(artifact ArtifactResult) string {
 	packageVersion := servertext.Line(artifact.PackageVersion)
 	if name == "" || packageVersion == "" {
 		return servertext.Line(artifact.Filename)
+	}
+	return packageLabel(name, packageVersion)
+}
+
+// packageLabel writes a release as its own tools do: a Maven name already has a
+// colon in it, which no other Artifact Protocol allows.
+func packageLabel(name string, packageVersion string) string {
+	if strings.Contains(name, ":") {
+		return name + ":" + packageVersion
 	}
 	return name + "@" + packageVersion
 }
@@ -795,14 +830,14 @@ func Write(result Result, format Format, writer io.Writer) error {
 			}
 		}
 		for _, artifact := range result.Artifacts {
-			packageLabel := servertext.Line(artifact.PackageName)
+			label := servertext.Line(artifact.PackageName)
 			if packageVersion := servertext.Line(artifact.PackageVersion); packageVersion != "" {
-				packageLabel += "@" + packageVersion
+				label = packageLabel(label, packageVersion)
 			}
-			if packageLabel == "" {
-				packageLabel = "package pending"
+			if label == "" {
+				label = "package pending"
 			}
-			if _, err := fmt.Fprintf(writer, "%s %s %s\n", servertext.Line(artifact.Filename), servertext.Line(artifact.State), packageLabel); err != nil {
+			if _, err := fmt.Fprintf(writer, "%s %s %s\n", servertext.Line(artifact.Filename), servertext.Line(artifact.State), label); err != nil {
 				return err
 			}
 		}

@@ -2,19 +2,16 @@ package publish
 
 import (
 	"archive/zip"
-	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 
-	"github.com/packagemaze/maze-cli/internal/nugetxml"
 	"github.com/packagemaze/maze-cli/internal/servertext"
+	"github.com/packagemaze/maze-cli/internal/xmltree"
 )
 
 const (
@@ -22,11 +19,6 @@ const (
 	nugetSymbolExtension  = ".snupkg"
 	maxNuGetPackageBytes  = 1 << 30
 	maxNuspecBytes        = 1 << 20
-
-	stateError      = "error"
-	stateNotStarted = "not_started"
-	stateReady      = "ready"
-	stateUnknown    = "unknown"
 )
 
 var nugetFilename = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]*\.nupkg$`)
@@ -144,7 +136,7 @@ func readNuGetIdentity(path string) (string, string, error) {
 	if len(content) > maxNuspecBytes {
 		return "", "", errors.New("its .nuspec is larger than 1 MiB")
 	}
-	root, err := nugetxml.Parse(content)
+	root, err := xmltree.Parse(content)
 	if err != nil {
 		return "", "", fmt.Errorf("its .nuspec is not valid XML: %w", err)
 	}
@@ -185,114 +177,16 @@ func normalizedNuGetVersion(version string) string {
 	return normalized
 }
 
-// SessionResult is one Publish Session of a command that needed several.
-type SessionResult struct {
-	Filename         string `json:"filename"`
-	PublishSessionID string `json:"publish_session_id"`
-	Resumed          bool   `json:"resumed,omitempty"`
-	State            string `json:"state"`
-}
-
-// sessionObserver remembers how far one package got, which decides whether a
-// failure leaves its result unknown.
-type sessionObserver struct {
-	Client
-	completing bool
-	session    CreatePublishSessionResponse
-}
-
-func (o *sessionObserver) CreateSession(ctx context.Context, feed string, token string, request CreatePublishSessionRequest) (CreatePublishSessionResponse, error) {
-	session, err := o.Client.CreateSession(ctx, feed, token, request)
-	o.session = session
-	return session, err
-}
-
-func (o *sessionObserver) CompleteUpload(ctx context.Context, token string, completion CompletionInstruction, upload UploadResult) error {
-	o.completing = true
-	err := o.Client.CompleteUpload(ctx, token, completion, upload)
-	var status *StatusError
-	if errors.As(err, &status) && status.StatusCode < http.StatusInternalServerError && !retryablePackageMazeRequestError(ctx, err) {
-		o.completing = false
+// nugetBatches gives each package a Publish Session of its own, because a
+// session for a .NET Feed holds one package.
+func nugetBatches(paths []string, facts []ArtifactFact) []batch {
+	batches := make([]batch, 0, len(facts))
+	for index, fact := range facts {
+		batches = append(batches, batch{
+			facts:    facts[index : index+1],
+			paths:    paths[index : index+1],
+			releases: []release{{label: fact.Filename, files: []int{0}}},
+		})
 	}
-	return err
-}
-
-// publishNuGetPackages publishes one package after another, because a Publish
-// Session for a .NET Feed holds one package. It stops at the first failure.
-func publishNuGetPackages(ctx context.Context, run sessionRun, paths []string, facts []ArtifactFact) (Result, error) {
-	if len(paths) == 1 {
-		return run.publish(ctx, run.client, paths, facts)
-	}
-	total := Result{State: stateReady}
-	report := func(index int, outcome string) {
-		_, _ = fmt.Fprintf(run.reporter, "%d of %d: %s %s\n", index+1, len(facts), servertext.Line(facts[index].Filename), outcome)
-	}
-	for index := range paths {
-		observer := &sessionObserver{Client: run.client}
-		var result Result
-		err := run.tokenStillValid()
-		if err == nil {
-			result, err = run.publish(ctx, observer, paths[index:index+1], facts[index:index+1])
-		}
-		artifact := ArtifactResult{Filename: facts[index].Filename, PackageName: facts[index].PackageName, PackageVersion: facts[index].PackageVersion, State: result.State}
-		if len(result.Artifacts) == 1 {
-			artifact = result.Artifacts[0]
-		}
-		if err != nil && result.State == "" {
-			artifact.State = stateError
-			if observer.completing {
-				artifact.State = stateUnknown
-			}
-			result.State = artifact.State
-		}
-		total.Artifacts = append(total.Artifacts, artifact)
-		if session := observer.session.PublishSession; session.ID != "" {
-			total.ArtifactProtocol = firstNonEmpty(session.ArtifactProtocol, total.ArtifactProtocol)
-			total.PublishSessionID = session.ID
-			total.Resumed = total.Resumed || session.Resumed
-			total.PublishSessions = append(total.PublishSessions, SessionResult{Filename: facts[index].Filename, PublishSessionID: session.ID, Resumed: session.Resumed, State: result.State})
-		}
-		if err == nil {
-			report(index, nugetOutcome(result))
-			if result.State != stateReady {
-				total.State = result.State
-			}
-			continue
-		}
-		total.State = stateError
-		if artifact.State == stateUnknown {
-			total.State = stateUnknown
-			report(index, "has an unknown result")
-		} else {
-			report(index, "failed")
-		}
-		for rest := index + 1; rest < len(facts); rest++ {
-			report(rest, "not started")
-			total.Artifacts = append(total.Artifacts, ArtifactResult{Filename: facts[rest].Filename, PackageName: facts[rest].PackageName, PackageVersion: facts[rest].PackageVersion, State: stateNotStarted})
-		}
-		var status *StatusError
-		if index > 0 && errors.As(err, &status) && status.StatusCode == http.StatusUnauthorized {
-			err = fmt.Errorf("the Token worked for the package before this one and is refused now, so it has probably expired; get a new Token: %w", err)
-		}
-		hint := "When the cause is fixed, run the same command again"
-		if artifact.State == stateUnknown {
-			hint = "Run the same command again to learn the result"
-		}
-		return total, fmt.Errorf("%s: %w\n%s: a package that already arrived is not published twice", servertext.Line(facts[index].Filename), err, hint)
-	}
-	return total, nil
-}
-
-func nugetOutcome(result Result) string {
-	awaiting := func(approval *PublishApproval) bool {
-		return approval != nil && approval.State == PublishApprovalAwaiting
-	}
-	switch {
-	case awaiting(result.PublishApproval) || slices.ContainsFunc(result.Artifacts, func(artifact ArtifactResult) bool { return awaiting(artifact.PublishApproval) }):
-		return "waits for approval"
-	case result.State == stateReady:
-		return "published"
-	default:
-		return "sent, state " + servertext.Line(result.State)
-	}
+	return batches
 }

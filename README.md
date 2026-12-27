@@ -699,6 +699,52 @@ lists every file in `artifacts`, with the state `not_started` where that applies
 and each session in `publish_sessions`; `publish_session_id` is the last one
 started.
 
+For Maven releases, name one folder that has the layout of a Maven repository.
+Maven and Gradle both write such a folder without a further plugin.
+
+With Maven:
+
+```sh
+mvn clean
+mvn deploy -DaltDeploymentRepository=local::file:./target/staging
+maze publish target/staging --feed <organization>/<maven-feed>
+```
+
+With Gradle, add a repository to the `maven-publish` plugin, for a build with
+several projects in each of them, and run `gradle publish`:
+
+```kotlin
+publishing {
+    repositories {
+        maven { url = uri(rootProject.layout.buildDirectory.dir("staging")) }
+    }
+}
+```
+
+```sh
+maze publish build/staging --feed <organization>/<maven-feed>
+```
+
+Start with an empty folder: `maze` publishes every release in it, older ones
+included. It takes POMs, Gradle `.module` files, artifacts with and without a
+classifier, and their `.asc` signatures. It compares checksum files with their
+files and then leaves them out, together with `maven-metadata.xml`, because
+PackageMaze writes both itself.
+
+`maze` checks the whole folder before it sends anything. It stops when there is a
+snapshot, a file that belongs to no release, a symbolic link, a checksum that
+does not match, a release without a POM or with more than 96 files, a file over
+1 GiB, or a POM that names another release than its folder.
+
+A release is published completely or not at all. A Publish Session holds up to
+96 files, so a larger folder is split into several, always between releases.
+When releases of a session fail, the others in it stay published, and no further
+session is started. `maze` then exits non-zero and prints for each release
+whether it is published, failed, has an unknown result, or was not started. With
+publish approval on, each session waits for its own approval, and `maze` prints
+every link. In JSON output, `artifacts` lists every file with its state, and
+`publish_sessions` the releases of each session when there are several.
+
 On a Feed with publish approval on, a publish holds its new versions until an
 Organization Admin approves the Run that published them. `maze publish` still
 succeeds and prints, on stderr, `<name>@<version> is waiting for an

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -151,7 +152,7 @@ func TestPublishSendsSeveralNuGetPackagesInOrder(t *testing.T) {
 	if len(server.requests) != 2 || len(server.requests[0].Artifacts) != 1 || server.requests[0].PublicationRequestID == server.requests[1].PublicationRequestID {
 		t.Fatalf("requests = %#v", server.requests)
 	}
-	if want := []SessionResult{{Filename: "Beta.1.0.0.nupkg", PublishSessionID: "session_1", State: "ready"}, {Filename: "Alpha.2.0.0-rc.1.nupkg", PublishSessionID: "session_2", State: "ready"}}; !slices.Equal(result.PublishSessions, want) || result.State != "ready" || result.PublishSessionID != "session_2" {
+	if want := []SessionResult{{Filename: "Beta.1.0.0.nupkg", PublishSessionID: "session_1", State: "ready"}, {Filename: "Alpha.2.0.0-rc.1.nupkg", PublishSessionID: "session_2", State: "ready"}}; !reflect.DeepEqual(result.PublishSessions, want) || result.State != "ready" || result.PublishSessionID != "session_2" {
 		t.Fatalf("result = %#v", result)
 	}
 	for _, want := range []string{"Skipping Beta.1.0.0.snupkg: PackageMaze does not take symbol packages\n", "1 of 2: Beta.1.0.0.nupkg published\n", "2 of 2: Alpha.2.0.0-rc.1.nupkg published\n"} {

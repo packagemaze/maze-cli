@@ -266,10 +266,11 @@ func newPublishCommand(authDeps auth.Dependencies, publishDeps publishcmd.Depend
 	command := &cobra.Command{
 		Use:   "publish [paths...] --feed <organization/feed>",
 		Short: "Publish artifacts to a PackageMaze Feed",
-		Long:  "Publish artifacts by asking PackageMaze for a backend-steered plan, uploading bytes, and waiting for Publish Finalization.",
+		Long:  "Publish artifacts by asking PackageMaze for a backend-steered plan, uploading bytes, and waiting for Publish Finalization. For a Maven Feed, name one folder with the layout of a Maven repository.",
 		Example: "  maze publish dist/* --feed your-org/your-feed\n" +
 			"  maze publish ./package-1.0.0.tgz --feed your-org/your-feed --json\n" +
-			"  maze publish bin/Release/*.nupkg --feed your-org/your-nuget-feed",
+			"  maze publish bin/Release/*.nupkg --feed your-org/your-nuget-feed\n" +
+			"  maze publish target/staging --feed your-org/your-maven-feed",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runDeps := publishDeps

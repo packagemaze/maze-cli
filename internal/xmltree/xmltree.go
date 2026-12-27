@@ -1,6 +1,6 @@
-// Package nugetxml reads the XML files .NET package tools write: NuGet.Config,
-// MSBuild project files, solution files, and the .nuspec inside a package.
-package nugetxml
+// Package xmltree reads the small XML files that .NET and Maven tools write, such
+// as NuGet.Config, MSBuild projects, a .nuspec, or a POM, into a tree.
+package xmltree
 
 import (
 	"bytes"
