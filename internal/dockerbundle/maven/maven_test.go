@@ -70,7 +70,8 @@ echo "FIRST=$1 LAST=$(echo "$MAVEN_ARGS" | rev | cut -c1-4 | rev)"
 cat "$2" "$COURSIER_CREDENTIALS" "$COURSIER_MIRRORS"
 echo "MODES=$(ls -l "$2" "$COURSIER_CREDENTIALS" "$COURSIER_MIRRORS" | cut -c1-10 | tr '\n' ' ')"
 echo "ENV=$MAZE_TOKEN $COURSIER_REPOSITORIES"
-echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 basename)"`)
+cat "$MAZE_GRADLE_INIT_SCRIPT" "$SBT_CREDENTIALS" "${SBT_OPTS##*=}"
+echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 basename | sort | tr '\n' ' ')"`)
 	if err != nil {
 		t.Fatalf("script failed: %v\n%s", err, output)
 	}
@@ -81,7 +82,10 @@ echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 b
 		"packagemaze.to=https://pkg.packagemaze.com/acme/jvm\n",
 		"MODES=-rw------- -rw------- -rw------- \n",
 		"ENV=" + token + " https://pkg.packagemaze.com/acme/jvm\n",
-		"HOLDING=credentials.properties\n",
+		"HOLDING=credentials.properties sbt-credentials \n",
+		"new URI('https://pkg.packagemaze.com/acme/jvm')",
+		"realm=PackageMaze\nhost=pkg.packagemaze.com\nuser=__token__\npassword=" + token + "\n",
+		"[repositories]\n  packagemaze: https://pkg.packagemaze.com/acme/jvm\n",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("output is missing %q:\n%s", want, output)

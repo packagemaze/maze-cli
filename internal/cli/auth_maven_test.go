@@ -60,6 +60,27 @@ func TestAuthExecConfiguresAMavenFeedAndCleansUp(t *testing.T) {
 	h.assertWorkspaceRemoved()
 }
 
+func TestAuthExecAddsTheInitScriptToAGradleCommand(t *testing.T) {
+	h := newExecHarness(t, mavenFeedResponse)
+	h.inspect = func(env map[string]string) {
+		if content, err := os.ReadFile(env["MAZE_GRADLE_INIT_SCRIPT"]); err != nil || strings.Contains(string(content), execToken) {
+			t.Errorf("init script = %s, err = %v", content, err)
+		}
+	}
+	_, stderr, err := h.execute("--feed", "acme/jvm", "--purpose", "install", "--", "./gradlew", "build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := h.child.spec.Args
+	if h.child.spec.Path != "./gradlew" || len(args) != 3 || args[0] != "--init-script" || args[1] != h.child.env["MAZE_GRADLE_INIT_SCRIPT"] || args[2] != "build" {
+		t.Errorf("argv = %s %v", h.child.spec.Path, args)
+	}
+	if stderr != "" || strings.Contains(strings.Join(args, " "), execToken) {
+		t.Errorf("stderr = %q, args = %v", stderr, args)
+	}
+	h.assertWorkspaceRemoved()
+}
+
 func TestAuthExecRefusesToRunMavenInsecurely(t *testing.T) {
 	for _, test := range []struct {
 		feedURL string

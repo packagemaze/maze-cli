@@ -514,10 +514,13 @@ command starts keep its environment, with the Token, in memory after `maze` has
 ended. On a machine that you share or reuse, stop that with `dotnet restore
 --disable-build-servers`, which `dotnet build` accepts too.
 
-For a Maven Feed it configures Maven 3.9 or later and Coursier (`cs`):
+For a Maven Feed it configures Maven 3.9 or later, Gradle, Coursier (`cs`), and
+sbt:
 
 ```sh
 maze auth exec --feed <organization>/<feed> --purpose install -- mvn verify
+maze auth exec --feed <organization>/<feed> --purpose install -- ./gradlew build
+maze auth exec --feed <organization>/<feed> --purpose install -- sbt compile
 maze auth exec --feed <organization>/<feed> --purpose install -- cs fetch <group>:<artifact>:<version>
 ```
 
@@ -527,6 +530,9 @@ maze auth exec --feed <organization>/<feed> --purpose install -- cs fetch <group
 | `COURSIER_REPOSITORIES` | the Feed URL |
 | `COURSIER_CREDENTIALS` | a private file with the Token, for the Feed's host over `https` only |
 | `COURSIER_MIRRORS` | a private file that sends Maven Central's addresses to the Feed |
+| `SBT_OPTS` | your own `SBT_OPTS`, then options that make a private repository list the only one |
+| `SBT_CREDENTIALS` | a private file with the Token, for the Feed's host |
+| `MAZE_GRADLE_INIT_SCRIPT` | a private Gradle init script |
 
 In Maven, the Feed is the mirror of every repository, so `pom.xml` needs no
 change. The private `settings.xml` refers to `${env.MAZE_TOKEN}`. It takes the
@@ -551,12 +557,38 @@ starts Maven, check the version yourself. `mvnw` downloads Maven itself from the
 address in `maven-wrapper.properties`, not from the Feed. Maven takes packages
 that are already in `~/.m2/repository` from there.
 
+Gradle has no variable that loads an init script. When the command is `gradle`
+or `gradlew`, `maze` adds `--init-script` with the private script to it. When
+another program starts Gradle, add it there; otherwise Gradle uses the project's
+own repositories. `maze` reminds you when the directory has a Gradle build:
+
+```sh
+gradle --init-script "$MAZE_GRADLE_INIT_SCRIPT" build
+```
+
+The script sends every Maven repository that a build, its plugins, and its
+settings name to the Feed, `gradlePluginPortal()` included. It leaves alone:
+
+- `mavenLocal()` and other repositories on your disk.
+- Ivy repositories, such as the one a Node.js plugin downloads Node from. Gradle
+  asks them directly, without the Token, and the script names each host.
+- Publishing repositories. To publish to the Feed, name it in the build with
+  `credentials { username = "__token__"; password = System.getenv("MAZE_TOKEN") }`.
+
+A repository that signs in with an HTTP header stops the build. `gradlew`
+downloads Gradle itself from the address in `gradle-wrapper.properties`. The
+Gradle daemon keeps its environment, with the Token, in memory after `maze` has
+ended; on a machine that you share or reuse, pass `--no-daemon`.
+
+sbt uses only the Feed: the project's `resolvers` do not apply. To publish, set
+`publishTo := Some("packagemaze" at "https://pkg.packagemaze.com/<organization>/<feed>")`.
+
 Coursier still uses a repository that you add with `-r`. A command takes one
 Maven Feed; it can be combined with Feeds of other Artifact Protocols.
 
 The command sees the Token as `MAZE_TOKEN` too. The Token is never printed
-and never put in an argument. Only Coursier's credentials file, written for a
-Maven Feed, holds it: the npm user config references `${MAZE_TOKEN}`, and the
+and never put in an argument. Only the credentials files for Coursier and sbt,
+written for a Maven Feed, hold it: the npm user config references `${MAZE_TOKEN}`, and the
 `NuGet.Config` references `%MAZE_TOKEN%`.
 `maze auth exec` never sets `cafile` or `cert` and never changes your own
 configuration files. `--verbose` names the Feeds and the variables set or
@@ -634,7 +666,8 @@ RUN --mount=type=secret,id=packagemaze_maven \
 ```
 
 The Maven bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
-sets for a Maven Feed. The image needs Maven 3.9 or later. The bundle stops the
+sets for a Maven Feed. Give Gradle its init script yourself:
+`gradle --no-daemon --init-script "$MAZE_GRADLE_INIT_SCRIPT" build`. The image needs Maven 3.9 or later. The bundle stops the
 step when the image's `MAVEN_ARGS` turns off Maven's certificate check; it cannot
 see the options of the commands after it.
 

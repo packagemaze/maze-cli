@@ -16,11 +16,17 @@ var (
 // mavenCommand says whether a command is Maven, and whether it is the wrapper
 // script of a project.
 func mavenCommand(command string) (wrapper bool, isMaven bool) {
+	name := commandName(command)
+	return name == "mvnw", name == "mvn" || name == "mvnw"
+}
+
+// commandName is a command without its directory and its Windows extension.
+func commandName(command string) string {
 	name := strings.ToLower(filepath.Base(command))
 	for _, extension := range []string{".cmd", ".bat"} {
 		name = strings.TrimSuffix(name, extension)
 	}
-	return name == "mvnw", name == "mvn" || name == "mvnw"
+	return name
 }
 
 // InstalledVersion reads the version of the Maven a command starts from its

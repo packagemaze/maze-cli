@@ -64,7 +64,7 @@ func TestContributorConfiguresMavenAndCoursier(t *testing.T) {
 		set["COURSIER_MIRRORS"] != filepath.Join("private", "coursier", "mirror.properties") {
 		t.Errorf("set = %v", set)
 	}
-	if len(files) != 3 || strings.Contains(files["maven/settings.xml"], token) || !strings.Contains(files["coursier/credentials.properties"], token) {
+	if len(files) != 6 || strings.Contains(files["maven/settings.xml"], token) || !strings.Contains(files["coursier/credentials.properties"], token) {
 		t.Errorf("files = %v", files)
 	}
 }
@@ -96,11 +96,66 @@ func TestContributorRefusesBeforeItWritesAnything(t *testing.T) {
 	}
 }
 
-func TestQuoteForMaven(t *testing.T) {
-	if got, err := quoteForMaven(`C:\Users\Jo Doe\settings.xml`, true); err != nil || got != `"C:\Users\Jo Doe\settings.xml"` {
+func TestContributorConfiguresSbt(t *testing.T) {
+	files := recordedFiles{}
+	source := Invocation{LookupEnv: func(name string) (string, bool) { return "-Xmx2g", name == "SBT_OPTS" }}
+	contribution, err := Contributor(source)(clientconfig.Request{Feeds: []clientconfig.Feed{mavenFeed(t, "acme/jvm")}, Token: token, Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := map[string]string{}
+	for _, v := range contribution.Set {
+		set[v.Name] = v.Value
+	}
+	if set["SBT_OPTS"] != "-Xmx2g -Dsbt.override.build.repos=true -Dsbt.repository.config="+filepath.Join("private", "sbt", "repositories") ||
+		set["SBT_CREDENTIALS"] != filepath.Join("private", "sbt", "credentials") {
+		t.Errorf("set = %v", set)
+	}
+	if !strings.Contains(files["sbt/credentials"], "password="+token) || strings.Contains(files["sbt/repositories"], token) {
+		t.Errorf("files = %v", files)
+	}
+}
+
+func TestContributorGivesGradleItsInitScript(t *testing.T) {
+	script := filepath.Join("private", "gradle", "init.gradle")
+	for _, test := range []struct {
+		command   string
+		file      string
+		arguments string
+		notices   int
+	}{
+		{"gradle", "", "--init-script " + script, 0},
+		{filepath.Join("app", "gradlew"), "build.gradle", "--init-script " + script, 0},
+		{"gradlew.bat", "", "--init-script " + script, 0},
+		{"make", "", "", 0},
+		{"make", "gradlew", "", 1},
+		{"make", "settings.gradle.kts", "", 1},
+		{"mvn", "build.gradle", "", 0},
+	} {
+		files := recordedFiles{}
+		source := invocation("", "", test.command, "build")
+		source.FileExists = func(name string) bool { return name == test.file }
+		contribution, err := Contributor(source)(clientconfig.Request{Feeds: []clientconfig.Feed{mavenFeed(t, "acme/jvm")}, Token: token, Files: files})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(contribution.Arguments, " "); got != test.arguments || len(contribution.Notices) != test.notices {
+			t.Errorf("%s with %q: arguments = %q, notices = %q", test.command, test.file, got, contribution.Notices)
+		}
+		if test.notices == 1 && contribution.Notices[0] != `Gradle calls inside this command need --init-script "$MAZE_GRADLE_INIT_SCRIPT" to use Feed acme/jvm.` {
+			t.Errorf("notice = %q", contribution.Notices[0])
+		}
+		if strings.Contains(files["gradle/init.gradle"], token) {
+			t.Error("the init script holds the Token")
+		}
+	}
+}
+
+func TestQuoteForScript(t *testing.T) {
+	if got, err := quoteForScript(`C:\Users\Jo Doe\settings.xml`, true); err != nil || got != `"C:\Users\Jo Doe\settings.xml"` {
 		t.Errorf("windows: %q, %v", got, err)
 	}
-	if got, err := quoteForMaven("/tmp/a b/settings.xml", false); err == nil || !strings.Contains(err.Error(), "TMPDIR") {
+	if got, err := quoteForScript("/tmp/a b/settings.xml", false); err == nil || !strings.Contains(err.Error(), "TMPDIR") {
 		t.Errorf("space: %q, %v", got, err)
 	}
 }

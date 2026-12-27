@@ -1,5 +1,5 @@
-// Package maven configures Maven-repository package clients (Maven and
-// Coursier) for a command, with the Feed in place of the repositories they
+// Package maven configures Maven-repository package clients (Maven, Gradle,
+// Coursier, and sbt) for a command, with the Feed in place of the repositories they
 // know.
 package maven
 
@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/packagemaze/maze-cli/internal/clientconfig"
@@ -22,10 +23,13 @@ type Invocation struct {
 	// MavenVersion reads the version of the Maven a command starts, or
 	// returns "" when it cannot tell. It may be nil.
 	MavenVersion func(command string) string
+	// FileExists looks in the command's working directory. It may be nil.
+	FileExists func(name string) bool
 }
 
-// Contributor writes Maven's settings and Coursier's files and sets the
-// variables that name them. It takes one Feed: Maven's mirror has one address.
+// Contributor writes each client's files and sets the variables that name them.
+// Gradle has no such variable: its init script goes into the arguments of a
+// Gradle command. It takes one Feed: Maven's mirror has one address.
 func Contributor(invocation Invocation) clientconfig.Contributor {
 	return func(request clientconfig.Request) (clientconfig.Contribution, error) {
 		if len(request.Feeds) != 1 {
@@ -48,7 +52,7 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 		if err != nil {
 			return clientconfig.Contribution{}, err
 		}
-		quoted, err := quoteForMaven(settings, filepath.Separator == '\\')
+		quoted, err := quoteForScript(settings, filepath.Separator == '\\')
 		if err != nil {
 			return clientconfig.Contribution{}, err
 		}
@@ -60,13 +64,56 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 		if err != nil {
 			return clientconfig.Contribution{}, err
 		}
-		return clientconfig.Contribution{Set: []clientconfig.Var{
+		initScript, err := request.Files.Write("gradle/"+mavenrepo.GradleInitScriptFile, []byte(mavenrepo.GradleInitScript(repository)))
+		if err != nil {
+			return clientconfig.Contribution{}, err
+		}
+		sbtRepositories, err := request.Files.Write("sbt/"+mavenrepo.SbtRepositoriesFile, []byte(mavenrepo.SbtRepositories(repository)))
+		if err != nil {
+			return clientconfig.Contribution{}, err
+		}
+		sbtCredentials, err := request.Files.Write("sbt/"+mavenrepo.SbtCredentialsFile, []byte(mavenrepo.SbtCredentials(feedURL, request.Token)))
+		if err != nil {
+			return clientconfig.Contribution{}, err
+		}
+		quotedRepositories, err := quoteForScript(sbtRepositories, filepath.Separator == '\\')
+		if err != nil {
+			return clientconfig.Contribution{}, err
+		}
+		inheritedSbtOpts, _ := invocation.LookupEnv(mavenrepo.SbtOptsEnv)
+		arguments, notices := gradle(invocation, initScript, request.Feeds[0].Reference)
+		return clientconfig.Contribution{Arguments: arguments, Notices: notices, Set: []clientconfig.Var{
 			{Name: mavenrepo.MavenArgsEnv, Value: strings.TrimSpace(mavenrepo.MavenArgs(quoted) + " " + inherited)},
 			{Name: mavenrepo.CoursierRepositoryEnv, Value: repository},
 			{Name: mavenrepo.CoursierCredentialsEnv, Value: fileURL(credentials)},
 			{Name: mavenrepo.CoursierMirrorsEnv, Value: mirrors},
+			{Name: mavenrepo.GradleInitScriptEnv, Value: initScript},
+			{Name: mavenrepo.SbtOptsEnv, Value: strings.TrimSpace(inheritedSbtOpts + " " + mavenrepo.SbtOpts(quotedRepositories))},
+			{Name: mavenrepo.SbtCredentialsEnv, Value: sbtCredentials},
 		}}, nil
 	}
+}
+
+// gradleFiles mark a directory as a Gradle build.
+var gradleFiles = []string{"gradlew", "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"}
+
+// gradle returns the arguments that give the init script to a Gradle command.
+// For another command in a Gradle build it returns a notice instead: a Gradle
+// that the command starts would not use the Feed, and would not say so.
+func gradle(invocation Invocation, initScript string, feed string) (arguments []string, notices []string) {
+	if len(invocation.Command) == 0 {
+		return nil, nil
+	}
+	switch commandName(invocation.Command[0]) {
+	case "gradle", "gradlew":
+		return []string{"--init-script", initScript}, nil
+	case "mvn", "mvnw":
+		return nil, nil
+	}
+	if invocation.FileExists != nil && slices.ContainsFunc(gradleFiles, invocation.FileExists) {
+		notices = []string{`Gradle calls inside this command need --init-script "$` + mavenrepo.GradleInitScriptEnv + `" to use Feed ` + feed + "."}
+	}
+	return nil, notices
 }
 
 func checkVersion(invocation Invocation) error {
@@ -79,17 +126,17 @@ func checkVersion(invocation Invocation) error {
 	return mavenrepo.CheckMavenVersion(invocation.MavenVersion(invocation.Command[0]))
 }
 
-// quoteForMaven quotes the settings path for MAVEN_ARGS. mvn.cmd takes a
-// quoted path; the mvn shell script splits the value at every space and knows
-// no quotes.
-func quoteForMaven(path string, windows bool) (string, error) {
+// quoteForScript quotes a path for MAVEN_ARGS and SBT_OPTS. The clients'
+// Windows scripts take a quoted path; their shell scripts split the value at
+// every space and know no quotes.
+func quoteForScript(path string, windows bool) (string, error) {
 	if !strings.ContainsAny(path, " \t\n*?[") {
 		return path, nil
 	}
 	if windows {
 		return `"` + path + `"`, nil
 	}
-	return "", errors.New("Maven cannot read its settings from " + path + " because the path has a space or a wildcard; set TMPDIR to a directory without one")
+	return "", errors.New("Maven and sbt cannot read a file at " + path + " because the path has a space or a wildcard; set TMPDIR to a directory without one")
 }
 
 // fileURL is how Coursier tells a file from a credential on every system.

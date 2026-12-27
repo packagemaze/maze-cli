@@ -1,5 +1,5 @@
 // Package mavenrepo describes a PackageMaze Feed to Maven-repository package
-// clients: Maven 3.9 or later and Coursier. It is what maze auth exec and maze
+// clients: Maven 3.9 or later, Gradle, Coursier, and sbt. It is what maze auth exec and maze
 // auth docker-bundle share, so both configure the clients the same way.
 //
 // Facts about the clients that shape the configuration:

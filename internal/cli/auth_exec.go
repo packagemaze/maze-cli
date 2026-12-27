@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -68,6 +69,8 @@ type execDependencies struct {
 	Environ    func() []string
 	// MavenVersion reads the version of an installed Maven; it may be nil.
 	MavenVersion func(command string) string
+	// FileExists looks in the working directory; it may be nil.
+	FileExists func(name string) bool
 }
 
 func defaultExecDependencies() execDependencies {
@@ -77,7 +80,13 @@ func defaultExecDependencies() execDependencies {
 		Signals:      subprocess.NotifySignals,
 		Environ:      os.Environ,
 		MavenVersion: maven.InstalledVersion,
+		FileExists:   fileExists,
 	}
+}
+
+func fileExists(name string) bool {
+	_, err := os.Stat(name)
+	return err == nil
 }
 
 // outputFlags print the Token, which maze auth exec gives only to the command.
@@ -94,8 +103,8 @@ func newAuthExecCommand(deps auth.Dependencies, execDeps execDependencies) *cobr
 			"PyPI Feeds: PIP_INDEX_URL and UV_DEFAULT_INDEX for the first Feed, PIP_EXTRA_INDEX_URL and UV_INDEX for the others. " +
 			"One Hex Feed: private Hex and Rebar3 configuration (HEX_HOME, REBAR_GLOBAL_CONFIG_DIR, REBAR_CACHE_DIR) with the Feed's public key, and the Feed in place of hexpm. " +
 			"NuGet Feeds: a private NuGet.Config with the Feeds as the only package sources, which every MSBuild restore reads through RestoreConfigFile, plus NuGetPackageSourceCredentials_packagemaze; an inherited NUGET_API_KEY is removed. " +
-			"One Maven Feed: private Maven settings, named in MAVEN_ARGS, with the Feed as the mirror of every repository (Maven 3.9 or later), and COURSIER_REPOSITORIES, COURSIER_CREDENTIALS and COURSIER_MIRRORS for Coursier. The Token is in MAZE_TOKEN.\n\n" +
-			"The Token is never printed or passed as an argument. No file holds it except Coursier's private credentials file, for a Maven Feed. maze exits with the command's exit status.",
+			"One Maven Feed: private Maven settings, named in MAVEN_ARGS, with the Feed as the mirror of every repository (Maven 3.9 or later), COURSIER_REPOSITORIES, COURSIER_CREDENTIALS and COURSIER_MIRRORS for Coursier, SBT_OPTS and SBT_CREDENTIALS for sbt, and an init script that maze adds to a gradle or gradlew command and names in MAZE_GRADLE_INIT_SCRIPT. The Token is in MAZE_TOKEN.\n\n" +
+			"The Token is never printed or passed as an argument. No file holds it except the private credentials files for Coursier and sbt, for a Maven Feed. maze exits with the command's exit status.",
 		Example: "  maze auth exec --feed your-org/npm --purpose install -- npm ci\n" +
 			"  maze auth exec --feed your-org/npm --feed your-org/pypi --purpose install -- make install\n" +
 			"  maze auth exec --feed your-org/hex --purpose install -- mix deps.get\n" +
@@ -170,6 +179,7 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 		Command:      argv,
 		LookupEnv:    func(name string) (string, bool) { return lookupEntry(inherited, name) },
 		MavenVersion: execDeps.MavenVersion,
+		FileExists:   execDeps.FileExists,
 	})
 	contribution, err := clientconfig.Configure(feeds, result.Token, contributors, workspace)
 	if err != nil {
@@ -180,9 +190,12 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 	if resolved.Verbose {
 		describeExec(cmd.ErrOrStderr(), providerDiagnostic(resolved, result.Provider), feeds, childContribution)
 	}
+	for _, notice := range contribution.Notices {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "maze auth exec: %s\n", notice)
+	}
 	code, err := execDeps.Run(subprocess.Spec{
 		Path:   argv[0],
-		Args:   argv[1:],
+		Args:   append(slices.Clone(contribution.Arguments), argv[1:]...),
 		Env:    clientconfig.Environ(inherited, childContribution),
 		Stdin:  cmd.InOrStdin(),
 		Stdout: cmd.OutOrStdout(),

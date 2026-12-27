@@ -10,10 +10,14 @@ import (
 	"github.com/packagemaze/maze-cli/internal/mavenrepo"
 )
 
-const configDirVar = "PACKAGEMAZE_MAVEN_CONFIG_DIR"
+const (
+	configDirVar = "PACKAGEMAZE_MAVEN_CONFIG_DIR"
+	// sbtPrefix keeps sbt's files apart from Coursier's in the one directory.
+	sbtPrefix = "sbt-"
+)
 
-// Render builds a POSIX sh script that writes Maven's settings and Coursier's
-// files to a temporary directory only its owner can open, exports the variables
+// Render builds a POSIX sh script that writes the files of Maven, Gradle,
+// Coursier, and sbt to a temporary directory only its owner can open, exports the variables
 // that name them, and removes the directory when the Dockerfile RUN shell
 // exits. It stops before that when the image's MAVEN_ARGS turns off Maven's
 // certificate check.
@@ -37,6 +41,9 @@ esac
 		{mavenrepo.SettingsFile, mavenrepo.Settings(repository)},
 		{mavenrepo.CoursierCredentialsFile, mavenrepo.CoursierCredentials(req.Feed.BaseURL, req.Token)},
 		{mavenrepo.CoursierMirrorsFile, mavenrepo.CoursierMirrors(repository)},
+		{mavenrepo.GradleInitScriptFile, mavenrepo.GradleInitScript(repository)},
+		{sbtPrefix + mavenrepo.SbtRepositoriesFile, mavenrepo.SbtRepositories(repository)},
+		{sbtPrefix + mavenrepo.SbtCredentialsFile, mavenrepo.SbtCredentials(req.Feed.BaseURL, req.Token)},
 	} {
 		fmt.Fprintf(&b, "  printf '%%s' %s > %s\n", dockerbundle.ShellQuote(file[1]), path(file[0]))
 	}
@@ -46,5 +53,8 @@ esac
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierRepositoryEnv, dockerbundle.ShellQuote(repository))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierCredentialsEnv, path(mavenrepo.CoursierCredentialsFile))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierMirrorsEnv, path(mavenrepo.CoursierMirrorsFile))
+	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.GradleInitScriptEnv, path(mavenrepo.GradleInitScriptFile))
+	fmt.Fprintf(&b, "export %s=\"${SBT_OPTS:+$SBT_OPTS }%s\"\n", mavenrepo.SbtOptsEnv, mavenrepo.SbtOpts("$"+configDirVar+"/"+sbtPrefix+mavenrepo.SbtRepositoriesFile))
+	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.SbtCredentialsEnv, path(sbtPrefix+mavenrepo.SbtCredentialsFile))
 	return b.String(), nil
 }
