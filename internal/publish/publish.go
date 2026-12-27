@@ -23,6 +23,7 @@ import (
 
 	"github.com/packagemaze/maze-cli/internal/ci"
 	mazeendpoint "github.com/packagemaze/maze-cli/internal/endpoint"
+	"github.com/packagemaze/maze-cli/internal/httpretry"
 	"github.com/packagemaze/maze-cli/internal/keystore"
 	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
@@ -311,6 +312,8 @@ type StatusError struct {
 	Reason string
 	// Detail is Reason, or else the response body.
 	Detail string
+	// RetryAfter is the response's Retry-After header, unparsed.
+	RetryAfter string
 }
 
 func (e *StatusError) Error() string {
@@ -355,21 +358,25 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	if err != nil {
 		return Result{}, ResolvedConfig{}, err
 	}
+	reporter := stderr
+	if reporter == nil {
+		reporter = io.Discard
+	}
+	progress := &lockedWriter{writer: reporter}
+	pace := newPacer(deps, progress)
 	client := deps.Client
 	if client == nil {
 		httpClient := deps.HTTPClient
 		if httpClient == nil {
 			httpClient = &http.Client{Timeout: resolved.Timeout}
 		}
-		client = NewClient(resolved.PackageClientURL, resolved.AllowInsecureLocalhost, httpClient)
+		packageMaze := NewClient(resolved.PackageClientURL, resolved.AllowInsecureLocalhost, httpClient)
+		packageMaze.pace = pace
+		client = packageMaze
 	}
 	uploader := deps.Uploader
 	if uploader == nil {
 		uploader = NewS3MultipartUploader()
-	}
-	reporter := stderr
-	if reporter == nil {
-		reporter = io.Discard
 	}
 
 	request := CreatePublishSessionRequest{
@@ -401,7 +408,6 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 	if err := updatePublicationResumeExpiry(deps.ResumeStore, resumeKey, requestID, session.PublishSession.ExpiresAt, dependencyNow(deps)); err != nil {
 		return Result{}, ResolvedConfig{}, err
 	}
-	progress := &lockedWriter{writer: reporter}
 	for _, artifact := range session.Plan.Artifacts {
 		if _, err := fmt.Fprintf(reporter, "Uploading %s\n", servertext.Line(artifact.Artifact.Filename)); err != nil {
 			return Result{}, ResolvedConfig{}, err
@@ -421,7 +427,7 @@ func Run(ctx context.Context, config Config, paths []string, deps Dependencies, 
 		if _, err := fmt.Fprintln(reporter, "Waiting for PackageMaze publish status"); err != nil {
 			return Result{}, ResolvedConfig{}, err
 		}
-		status, err = waitForStatus(ctx, client, resolved.Token, session.Plan.Wait, deps.Sleep)
+		status, err = waitForStatus(ctx, client, resolved.Token, session.Plan.Wait, pace)
 		if err != nil {
 			return Result{}, ResolvedConfig{}, err
 		}
@@ -809,46 +815,39 @@ func boundedSeconds(seconds int, defaultDuration time.Duration, maxDuration time
 	return time.Duration(seconds) * time.Second
 }
 
-func waitForStatus(ctx context.Context, client Client, token string, wait WaitInstruction, sleep func(context.Context, time.Duration) error) (PublishSessionStatusResponse, error) {
+func waitForStatus(ctx context.Context, client Client, token string, wait WaitInstruction, pace pacer) (PublishSessionStatusResponse, error) {
 	if strings.TrimSpace(wait.URL) == "" {
 		return PublishSessionStatusResponse{}, fmt.Errorf("PackageMaze publish plan did not include a status URL")
 	}
 	interval := boundedSeconds(wait.IntervalSeconds, 2*time.Second, maxWaitInterval)
 	timeout := boundedSeconds(wait.TimeoutSeconds, maxWaitTimeout, maxWaitTimeout)
-	if sleep == nil {
-		sleep = func(ctx context.Context, d time.Duration) error {
-			timer := time.NewTimer(d)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-				return nil
-			}
-		}
-	}
-	deadline := time.Now().Add(timeout)
-	var last PublishSessionStatusResponse
+	deadline := pace.now().Add(timeout)
 	for {
 		status, err := client.GetStatus(ctx, token, wait.URL)
-		if err != nil {
-			return PublishSessionStatusResponse{}, err
-		}
-		last = status
-		switch status.PublishSession.State {
-		case "ready", "error":
-			return status, nil
-		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return last, fmt.Errorf("PackageMaze publish did not reach ready before the wait timeout")
-		}
 		waitDuration := interval
-		if waitDuration > remaining {
-			waitDuration = remaining
+		if err != nil {
+			if ctx.Err() != nil {
+				return PublishSessionStatusResponse{}, ctx.Err()
+			}
+			if !retryablePackageMazeRequestError(ctx, err) {
+				return PublishSessionStatusResponse{}, err
+			}
+			waitDuration = max(interval, requestedDelay(err, pace.now()))
+		} else {
+			switch status.PublishSession.State {
+			case "ready", "error":
+				return status, nil
+			}
 		}
-		if err := sleep(ctx, waitDuration); err != nil {
-			return last, err
+		remaining := deadline.Sub(pace.now())
+		if remaining <= 0 {
+			if err != nil {
+				return PublishSessionStatusResponse{}, fmt.Errorf("the publish result is unknown: maze could not read the status before the wait timeout, and PackageMaze may still finish the publish; the last status check failed: %w", err)
+			}
+			return status, fmt.Errorf("PackageMaze publish did not reach ready before the wait timeout")
+		}
+		if err := pace.sleep(ctx, min(waitDuration, remaining)); err != nil {
+			return status, err
 		}
 	}
 }
@@ -1211,6 +1210,7 @@ type HTTPClient struct {
 	allowInsecureLocalhost bool
 	baseURL                string
 	httpClient             *http.Client
+	pace                   pacer
 }
 
 func NewClient(baseURL string, allowInsecureLocalhost bool, httpClient *http.Client) *HTTPClient {
@@ -1227,6 +1227,7 @@ func NewClient(baseURL string, allowInsecureLocalhost bool, httpClient *http.Cli
 		allowInsecureLocalhost: allowInsecureLocalhost,
 		baseURL:                strings.TrimRight(baseURL, "/"),
 		httpClient:             &cloned,
+		pace:                   newPacer(Dependencies{}, io.Discard),
 	}
 }
 
@@ -1248,17 +1249,15 @@ func (c *HTTPClient) CreateSession(ctx context.Context, feed string, token strin
 	if err != nil {
 		return CreatePublishSessionResponse{}, fmt.Errorf("encode PackageMaze publish request: %w", err)
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		var response CreatePublishSessionResponse
-		err := c.doJSONBytes(ctx, http.MethodPost, endpoint, token, content, &response, http.StatusOK, http.StatusCreated)
-		if err == nil {
-			return response, nil
-		}
-		if attempt == 1 || !retryablePackageMazeRequestError(ctx, err) {
-			return CreatePublishSessionResponse{}, err
-		}
+	var response CreatePublishSessionResponse
+	err = c.pace.send(ctx, "publish request", func() error {
+		response = CreatePublishSessionResponse{}
+		return c.doJSONBytes(ctx, http.MethodPost, endpoint, token, content, &response, http.StatusOK, http.StatusCreated)
+	})
+	if err != nil {
+		return CreatePublishSessionResponse{}, err
 	}
-	return CreatePublishSessionResponse{}, fmt.Errorf("PackageMaze publish request failed")
+	return response, nil
 }
 
 func retryablePackageMazeRequestError(ctx context.Context, err error) bool {
@@ -1297,16 +1296,9 @@ func (c *HTTPClient) CompleteUpload(ctx context.Context, token string, completio
 	if err != nil {
 		return fmt.Errorf("encode PackageMaze publish request: %w", err)
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		err := c.doJSONBytes(ctx, http.MethodPost, completion.URL, token, content, nil, http.StatusAccepted)
-		if err == nil {
-			return nil
-		}
-		if attempt == 1 || !retryablePackageMazeRequestError(ctx, err) {
-			return err
-		}
-	}
-	return fmt.Errorf("PackageMaze publish request failed")
+	return c.pace.send(ctx, "Artifact completion request", func() error {
+		return c.doJSONBytes(ctx, http.MethodPost, completion.URL, token, content, nil, http.StatusAccepted)
+	})
 }
 
 func (c *HTTPClient) GetStatus(ctx context.Context, token string, statusURL string) (PublishSessionStatusResponse, error) {
@@ -1387,7 +1379,7 @@ func (c *HTTPClient) doJSONBytes(ctx context.Context, method string, endpoint st
 			return ctx.Err()
 		}
 		var networkError net.Error
-		retryable := errors.As(err, &networkError)
+		retryable := errors.As(err, &networkError) && !httpretry.CertificateFailure(err)
 		message := servertext.Line(err.Error(), token)
 		if message == "" {
 			message = "request failed"
@@ -1405,6 +1397,7 @@ func (c *HTTPClient) doJSONBytes(ctx context.Context, method string, endpoint st
 			Endpoint:   servertext.Line(endpoint, token),
 			Reason:     reason,
 			Detail:     detail,
+			RetryAfter: response.Header.Get("Retry-After"),
 		}
 	}
 	if out == nil {

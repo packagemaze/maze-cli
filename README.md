@@ -536,6 +536,10 @@ that Plan without exposing its storage implementation. The CLI does not carry a
 legacy client-created transfer path. If Plan creation has a transient or
 ambiguous failure, `maze` retries it once with the exact same request identity
 and bytes so PackageMaze can safely return the already-created Plan.
+When PackageMaze answers Plan creation or transfer completion with HTTP 429,
+`maze` instead waits 1, 2, 4, 8, then 15 seconds between attempts, or longer when
+`Retry-After` asks, and prints one line per wait on stderr. It stops when the
+next attempt would come more than 2 minutes after the first.
 If the transfer completion acknowledgement is lost, `maze` asks PackageMaze to
 confirm the immutable Artifact and continues only when PackageMaze can do so.
 If an invocation stops before the Publish Session becomes terminal, rerunning
@@ -546,6 +550,12 @@ only the Artifact parts that PackageMaze's transfer destination has not already
 accepted. Independent missing parts transfer under a fixed concurrency bound;
 independent Artifacts also transfer under a separate fixed bound. Credential
 renewal remains future work.
+
+While it waits for PackageMaze status, `maze` keeps checking after a network
+failure, an unreadable answer, or HTTP 408, 429 or 5xx, and waits longer when a
+429 or 503 carries `Retry-After`. A refused certificate or any other 4xx ends the
+wait. If status checks are still failing when the wait times out, the error says
+that the publish result is unknown: PackageMaze may still finish it.
 
 On a Feed with publish approval on, a publish holds its new versions until an
 Organization Admin approves the Run that published them. `maze publish` still

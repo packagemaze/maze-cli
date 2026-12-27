@@ -1466,10 +1466,10 @@ func TestWaitForStatusCapsIntervalAndTimeout(t *testing.T) {
 			IntervalSeconds: 999_999_999,
 			TimeoutSeconds:  999_999_999,
 		},
-		func(_ context.Context, d time.Duration) error {
+		pacer{now: time.Now, sleep: func(_ context.Context, d time.Duration) error {
 			sleeps = append(sleeps, d)
 			return nil
-		},
+		}},
 	)
 	if err != nil {
 		t.Fatalf("waitForStatus returned error: %v", err)
