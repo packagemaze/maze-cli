@@ -489,6 +489,22 @@ removed: from NuGet 7.6 a push sends it to whichever server it names, and a key
 for another registry would be refused by the Feed. To push to another registry
 in the same command, pass its key with `--api-key`.
 
+To send a large package once instead of twice, give the Token to that one push
+as its API key:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose publish -- \
+  sh -c 'NUGET_API_KEY="$MAZE_TOKEN" dotnet nuget push <package>.nupkg --source packagemaze --configfile "$RestoreConfigFile"'
+```
+
+The .NET 10 SDK and `nuget.exe` 7.6 or later read that variable; the .NET 8 SDK
+ignores it and sends the package twice.
+
+In CI, pass `--non-interactive` to `dotnet nuget delete`, or `-NonInteractive`
+to `nuget.exe delete`. Without it they ask for confirmation, and with no input
+the .NET 10 SDK cancels the delete and still exits with 0. `dotnet nuget push`
+asks for nothing and has no such option.
+
 `maze` accepts only an `https` Feed URL and never sets
 `allowInsecureConnections`, so NuGet checks the server's certificate.
 
