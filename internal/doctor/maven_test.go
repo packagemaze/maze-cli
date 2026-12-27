@@ -2,7 +2,10 @@ package doctor
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -173,13 +176,59 @@ func TestUnfinishedGradleScriptsEndTheScan(t *testing.T) {
 	}
 }
 
-func TestMavenFeedWithATokenIsNotProbedYet(t *testing.T) {
-	prober := &fakeProber{}
-	report := runDoctor(t, Config{Dir: writeFixture(t, map[string]string{"settings.xml": settingsWith(feedMirror("*"))})}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
-	requireNotChecked(t, report, "live_token_check", "cannot test a Token against a Maven Feed yet")
-	if len(prober.requests) != 0 {
-		t.Fatalf("requests = %#v", prober.requests)
+func TestHTTPProberAsksAMavenFeedForItsRoot(t *testing.T) {
+	const paused = `{"code":"credential_paused","detail":"Sign in first."}`
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		username, token, _ := request.BasicAuth()
+		if request.Method != http.MethodGet || username != "__token__" {
+			t.Errorf("request = %s, username = %q", request.Method, username)
+		}
+		switch {
+		case request.URL.Path == "/acme/absent/":
+			writer.WriteHeader(http.StatusUnauthorized)
+		case request.URL.Path != "/acme/jars/":
+			writer.WriteHeader(http.StatusNotFound)
+		case token == "pm_paused":
+			writer.WriteHeader(http.StatusUnauthorized)
+			_, _ = writer.Write([]byte(paused))
+		case token == "pm_publish":
+			writer.WriteHeader(http.StatusForbidden)
+		case token != "pm_good":
+			writer.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer server.Close()
+	domain, err := newPackageClientDomain(server.URL, true)
+	if err != nil {
+		t.Fatal(err)
 	}
+	prober := NewHTTPProber(server.Client(), true)
+	for _, test := range []struct {
+		feed, token string
+		want        ProbeOutcome
+	}{
+		{"jars", "pm_good", ProbeAccepted},
+		{"jars", "pm_bad", ProbeTokenRejected},
+		{"jars", "pm_publish", ProbeTokenRejected},
+		{"jars", "pm_paused", ProbeTokenPaused},
+		{"absent", "pm_good", ProbeTokenRejected},
+		{"npm", "pm_good", ProbeFeedNotFound},
+	} {
+		result := prober.Probe(context.Background(), ProbeRequest{Feed: domain.feed("acme", test.feed), Protocol: ProtocolMaven, Token: test.token})
+		if result.Outcome != test.want {
+			t.Fatalf("%s with %s: %#v", test.feed, test.token, result)
+		}
+	}
+}
+
+func TestRefusedMavenProbeDoesNotSayWhetherTheFeedExists(t *testing.T) {
+	prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolMaven: {Outcome: ProbeTokenRejected, StatusCode: 401}}}
+	report := runDoctor(t, Config{Dir: writeFixture(t, map[string]string{"settings.xml": settingsWith(feedMirror("*"))})}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
+	refused := requireCode(t, report, "read_token_rejected", StatusFail)
+	if !strings.Contains(refused.Summary, "or no such Feed exists; the answer does not say which") {
+		t.Fatalf("summary = %q", refused.Summary)
+	}
+	forbidCode(t, report, "feed_not_found")
 }
 
 func TestMissingTokenForAMavenFeedSaysWhereItGoes(t *testing.T) {

@@ -442,10 +442,6 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 			outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; at most %d Feeds are probed per run. Pass --feed to choose.", feed.Slug(), maxProbedFeeds)}
 			continue
 		}
-		if feed.Protocol == ProtocolMaven {
-			outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; maze doctor cannot test a Token against a Maven Feed yet.", feed.Slug())}
-			continue
-		}
 		source, ok := tokens[feed.Organization]
 		if !ok {
 			if other, mismatched := otherDomain[feed.Organization]; mismatched {
@@ -499,7 +495,7 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 // file told us which, it asks as an npm client first. A refusal ends the search
 // there, because PackageMaze counts refused Tokens and would refuse this one for
 // any protocol; no Feed means the Token is good and the protocol another one, so
-// the PyPI, NuGet, and Hex questions follow. A Hex Feed refuses a PyPI client
+// the PyPI, NuGet, Maven, and Hex questions follow. A Hex Feed refuses a PyPI client
 // even with a good Token, so that one refusal leads to the Hex question too. A
 // Hex Feed never says that it does not exist, so that answer counts only when
 // the Token is accepted or paused.
@@ -513,8 +509,10 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 	}
 	result = prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolPyPI, Token: token})
 	if result.Outcome == ProbeFeedNotFound {
-		if nuget := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolNuGet, Token: token}); nuget.Outcome != ProbeFeedNotFound && nuget.Outcome != ProbeTokenRejected {
-			return nuget, ProtocolNuGet
+		for _, protocol := range []ArtifactProtocol{ProtocolNuGet, ProtocolMaven} {
+			if other := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: protocol, Token: token}); other.Outcome != ProbeFeedNotFound && other.Outcome != ProbeTokenRejected {
+				return other, protocol
+			}
 		}
 	}
 	if result.Outcome == ProbeFeedNotFound || result.Outcome == ProbeTokenRejected {

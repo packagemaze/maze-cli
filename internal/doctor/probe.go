@@ -73,8 +73,8 @@ func NewHTTPProber(httpClient *http.Client, allowInsecureLocalhost bool) *HTTPPr
 }
 
 // probeURL is the npm whoami control, the PyPI Simple API root, the Hex
-// repository's public key, or the NuGet service index. None changes anything,
-// and each needs a Token with Read access to the Feed, except the service
+// repository's public key, the NuGet service index, or the Feed Base URL that is
+// the root of a Maven repository. None changes anything, and each needs a Token with Read access to the Feed, except the service
 // index, which also answers a Token that can only publish.
 func probeURL(feed Feed, protocol ArtifactProtocol) string {
 	switch protocol {
@@ -84,6 +84,8 @@ func probeURL(feed Feed, protocol ArtifactProtocol) string {
 		return feed.HexPublicKeyURL()
 	case ProtocolNuGet:
 		return feed.NuGetServiceIndexURL()
+	case ProtocolMaven:
+		return feed.BaseURL
 	}
 	return feed.BaseURL + "-/whoami"
 }
@@ -98,10 +100,13 @@ func (p *HTTPProber) Probe(ctx context.Context, request ProbeRequest) ProbeResul
 		return ProbeResult{Outcome: ProbeUnexpected, Err: err}
 	}
 	probeSecrets := []string{request.Token}
-	if request.Protocol == ProtocolPyPI || request.Protocol == ProtocolNuGet {
+	if request.Protocol == ProtocolPyPI || request.Protocol == ProtocolNuGet || request.Protocol == ProtocolMaven {
 		accept := "application/vnd.pypi.simple.v1+html, text/html;q=0.9"
-		if request.Protocol == ProtocolNuGet {
+		switch request.Protocol {
+		case ProtocolNuGet:
 			accept = "application/json"
+		case ProtocolMaven:
+			accept = "*/*"
 		}
 		httpRequest.Header.Set("Accept", accept)
 		credentials := base64.StdEncoding.EncodeToString([]byte("__token__:" + request.Token))
@@ -232,7 +237,7 @@ func probeCheck(result ProbeResult, feed Feed, protocol ArtifactProtocol, source
 			"feed_not_found",
 			StatusFail,
 			fmt.Sprintf("No %s Feed answers at %s (HTTP 404).", protocolLabel(protocol), target),
-			fmt.Sprintf("Check the Organization and Feed names against PackageMaze. npm clients use the Feed Base URL %s; pip, uv, and Poetry use %s; NuGet clients use %s. See %s", feed.BaseURL, feed.SimpleURL(), feed.NuGetServiceIndexURL(), DocsFixAFailingInstall),
+			fmt.Sprintf("Check the Organization and Feed names against PackageMaze. npm clients, Maven, and Gradle use the Feed Base URL %s; pip, uv, and Poetry use %s; NuGet clients use %s. See %s", feed.BaseURL, feed.SimpleURL(), feed.NuGetServiceIndexURL(), DocsFixAFailingInstall),
 		).forFeed(feed)
 	case ProbeThrottled:
 		return check(

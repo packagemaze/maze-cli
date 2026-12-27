@@ -819,7 +819,8 @@ exactly as that Feed's package client would: `GET <Feed Base URL>-/whoami` with
 the Token as a Bearer credential for npm Feeds, `GET <Feed Base URL>simple/`
 with `__token__` Basic credentials for PyPI Feeds, `GET <Feed Base URL>public_key`
 with the Token as the whole `Authorization` value for Hex Feeds, `GET <Feed Base
-URL>v3/index.json` with `__token__` Basic credentials for NuGet Feeds. The answer proves the Token
+URL>v3/index.json` with `__token__` Basic credentials for NuGet Feeds, `GET <Feed Base URL>` with
+the same credentials for Maven Feeds. The answer proves the Token
 is accepted for reads (`read_token_ready`), rejected
 (`read_token_rejected`), paused (`read_token_paused`), or that no Feed answers
 at that address (`feed_not_found`). A refusal does not say whether the
@@ -918,8 +919,7 @@ It checks:
   has `aether.connector.https.securityMode` instead.
 
 Build scripts are programs and are never run: only literal addresses are read,
-and the report lists computed ones under `not_checked`. The Token is not tested
-against a Maven Feed yet.
+and the report lists computed ones under `not_checked`.
 
 Security notes specific to `maze doctor`:
 
