@@ -525,7 +525,7 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 
 func standardNotChecked() []NotChecked {
 	return []NotChecked{
-		{Check: "user_level_client_config", Reason: "User-level client configuration (~/.npmrc, pip and uv credentials, Poetry's auth store, the user's NuGet.Config, ~/.m2/settings.xml, ~/.gradle/gradle.properties) was not read; credentials belong there, not in the repository."},
+		{Check: "user_level_client_config", Reason: "User-level client configuration (~/.npmrc, pip and uv credentials, Poetry's auth store, the user's NuGet.Config, ~/.m2/settings.xml and conf/settings.xml of the Maven installation, ~/.gradle/gradle.properties) was not read; credentials belong there, not in the repository."},
 		{Check: "package_version_policy", Reason: "Whether a specific Package Version is held by the Minimum Age Policy, blocked by a rule, or delisted was not checked; the install error names the package, and " + DocsFixAFailingInstall + " maps it to the fix."},
 	}
 }

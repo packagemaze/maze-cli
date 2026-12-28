@@ -916,7 +916,8 @@ It checks:
 - switches that turn off the certificate check, and Gradle's
   `allowInsecureProtocol`, reported as `insecure_connection_allowed`. Maven 3.9
   ignores `maven.wagon.http.ssl.insecure` unless the wagon transport is on, and
-  has `aether.connector.https.securityMode` instead.
+  has `aether.connector.https.securityMode` instead; Maven 4 calls it
+  `aether.transport.https.securityMode`. Both take a repository ID at the end.
 
 Build scripts are programs and are never run: only literal addresses are read,
 and the report lists computed ones under `not_checked`.
@@ -931,7 +932,8 @@ Security notes specific to `maze doctor`:
   requested.
 - It does not read user-level client configuration (`~/.npmrc`, pip or uv
   credentials, Poetry's auth store, `~/.hex/hex.config`, the user's
-  `NuGet.Config`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`); the report lists that
+  `NuGet.Config`, `~/.m2/settings.xml`, `conf/settings.xml` of the Maven
+  installation, `~/.gradle/gradle.properties`); the report lists that
   under `not_checked`.
 
 ## GitHub Actions

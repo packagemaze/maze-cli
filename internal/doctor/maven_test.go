@@ -109,6 +109,43 @@ func TestMavenFindings(t *testing.T) {
 	})
 }
 
+func TestEveryMavenSwitchThatWeakensTheCertificateCheckIsReported(t *testing.T) {
+	pom := pomWith("")
+	for _, test := range []struct {
+		arguments string
+		want      []string
+		summary   string
+	}{
+		{"-Daether.connector.https.securityMode=insecure", []string{insecureFailure}, "so Maven does not check any server's certificate"},
+		{"-Daether.transport.https.securityMode=insecure", []string{insecureFailure}, "so Maven 4 does not check any server's certificate"},
+		{"-Daether.connector.https.securityMode.packagemaze=insecure", []string{insecureFailure}, "sets aether.connector.https.securityMode.packagemaze to insecure, so Maven does not check the certificate of repository packagemaze"},
+		{"-Daether.transport.https.securityMode.packagemaze=insecure", []string{insecureFailure}, "so Maven 4 does not check the certificate of repository packagemaze"},
+		{"-Dmaven.wagon.http.ssl.insecure=true", []string{insecureWarning}, "sets maven.wagon.http.ssl.insecure"},
+		{"-Dmaven.wagon.http.ssl.allowall=true", []string{insecureWarning}, "sets maven.wagon.http.ssl.allowall"},
+		{"-Dmaven.wagon.http.ssl.ignore.validity.dates=true", []string{insecureWarning}, "sets maven.wagon.http.ssl.ignore.validity.dates"},
+		{"-D aether.transport.https.securityMode=insecure", []string{insecureFailure}, ""},
+		{"--define maven.wagon.http.ssl.insecure", []string{insecureWarning}, ""},
+		{"--define=maven.wagon.http.ssl.insecure=true", []string{insecureWarning}, ""},
+		{"-Daether.connector.https.securityMode=\"insecure\"", []string{insecureFailure}, ""},
+		{"-Daether.connector.https.securityMode=default -Daether.transport.https.securityMode.packagemaze=default -Dmaven.wagon.http.ssl.insecure=false", nil, ""},
+		{"-X --define", nil, ""},
+	} {
+		inFile := map[string]string{"pom.xml": pom, "settings.xml": settingsWith(feedMirror("*")), ".mvn/maven.config": test.arguments}
+		inEnvironment := map[string]string{"pom.xml": pom, "settings.xml": settingsWith(feedMirror("*"))}
+		for name, report := range map[string]Report{
+			".mvn/maven.config": offlineReport(t, inFile, nil),
+			"env:MAVEN_ARGS":    offlineReport(t, inEnvironment, map[string]string{"MAVEN_ARGS": test.arguments}),
+		} {
+			if got := problemCodes(report); !slices.Equal(got, test.want) {
+				t.Errorf("%s in %s: problems = %v, want %v", test.arguments, name, got, test.want)
+			}
+			if test.want != nil && !strings.HasPrefix(report.Checks[0].Summary, name+" sets ") || !strings.Contains(report.Checks[0].Summary, test.summary) {
+				t.Errorf("%s in %s: summary = %q", test.arguments, name, report.Checks[0].Summary)
+			}
+		}
+	}
+}
+
 func TestGradleFindings(t *testing.T) {
 	kotlin := func(repositories string) string {
 		return "dependencyResolutionManagement {\n    repositories {\n" + repositories + "\n    }\n}\n"

@@ -27,8 +27,8 @@ var mavenSettingsNames = []string{"settings.xml", ".mvn/settings.xml"}
 var (
 	mavenReference      = regexp.MustCompile(`\$\{[^}]+\}`)
 	mavenArgument       = regexp.MustCompile(`"[^"]*"|'[^']*'|\S+`)
-	mavenWagonTLSSwitch = regexp.MustCompile(`^-D(maven\.wagon\.http\.ssl\.(?:insecure|allowall))(?:=(.*))?$`)
-	mavenResolverTLS    = regexp.MustCompile(`^-D(aether\.connector\.https\.securityMode)=(.*)$`)
+	mavenWagonTLSSwitch = regexp.MustCompile(`^(maven\.wagon\.http\.ssl\.(?:insecure|allowall|ignore\.validity\.dates))(?:=(.*))?$`)
+	mavenResolverTLS    = regexp.MustCompile(`^(aether\.(connector|transport)\.https\.securityMode(?:\.([^\s=]+))?)=(.*)$`)
 	encryptedPassword   = regexp.MustCompile(`^\{.+\}$`)
 )
 
@@ -405,9 +405,34 @@ func mirrorFor(mirrors []mavenMirror, repository mavenRepository) (mavenMirror, 
 	return mavenMirror{}, false
 }
 
-// mavenTLSChecks reports switches that turn the certificate check off for every
-// server. Maven 3.9 and later use another HTTP client by default, which ignores
-// the maven.wagon switches and has its own.
+// mavenDefinitions returns the name=value of each property the arguments set, in
+// every spelling Maven accepts: -Dname, -D name, --define name, --define=name.
+func mavenDefinitions(arguments []string) []string {
+	var definitions []string
+	for index, argument := range arguments {
+		argument = strings.NewReplacer(`"`, "", "'", "").Replace(argument)
+		definition, long := strings.CutPrefix(argument, "--define=")
+		switch {
+		case long:
+		case argument == "-D" || argument == "--define":
+			if index+1 == len(arguments) {
+				continue
+			}
+			definition = strings.NewReplacer(`"`, "", "'", "").Replace(arguments[index+1])
+		case strings.HasPrefix(argument, "-D"):
+			definition = argument[len("-D"):]
+		default:
+			continue
+		}
+		definitions = append(definitions, definition)
+	}
+	return definitions
+}
+
+// mavenTLSChecks reports switches that turn the certificate check off. Maven 3.9
+// and later use another HTTP client by default, which ignores the maven.wagon
+// switches and has its own: aether.connector in Maven 3 and aether.transport in
+// Maven 4, for every server or, with an ID at the end, for one repository.
 func (r *reading) mavenTLSChecks(target *Feed, arguments []mavenArguments, env ci.LookupEnv) {
 	if target == nil {
 		return
@@ -419,16 +444,23 @@ func (r *reading) mavenTLSChecks(target *Feed, arguments []mavenArguments, env c
 	}
 	for _, list := range arguments {
 		at := servertext.Line(list.source)
-		for _, value := range list.values {
-			if match := mavenResolverTLS.FindStringSubmatch(value); match != nil && strings.EqualFold(match[2], "insecure") {
+		for _, definition := range mavenDefinitions(list.values) {
+			if match := mavenResolverTLS.FindStringSubmatch(definition); match != nil && strings.EqualFold(match[4], "insecure") {
+				name, version, effect := servertext.Line(match[1]), "Maven", "does not check any server's certificate and could send the Token to another server"
+				if match[2] == "transport" {
+					version = "Maven 4"
+				}
+				if match[3] != "" {
+					effect = fmt.Sprintf("does not check the certificate of repository %s and could send its credential to another server", servertext.Line(match[3]))
+				}
 				r.add(check(
 					"insecure_connection_allowed",
 					StatusFail,
-					fmt.Sprintf("%s sets %s to insecure, so Maven does not check any server's certificate and could send the Token to another server.", at, match[1]),
-					fmt.Sprintf("Remove %s.", match[1]),
+					fmt.Sprintf("%s sets %s to insecure, so %s %s.", at, name, version, effect),
+					fmt.Sprintf("Remove %s.", name),
 				).at(at).forFeed(*target))
 			}
-			if match := mavenWagonTLSSwitch.FindStringSubmatch(value); match != nil && (match[2] == "" || strings.EqualFold(match[2], "true")) {
+			if match := mavenWagonTLSSwitch.FindStringSubmatch(definition); match != nil && (match[2] == "" || strings.EqualFold(match[2], "true")) {
 				r.add(check(
 					"insecure_connection_allowed",
 					StatusWarning,
