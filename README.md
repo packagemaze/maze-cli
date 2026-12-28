@@ -539,10 +539,10 @@ change. The private `settings.xml` refers to `${env.MAZE_TOKEN}`. It takes the
 place of `~/.m2/settings.xml`, of the `conf/settings.xml` of the Maven
 installation, of `.mvn/settings.xml`, and of files named with `-s` or `-gs`:
 their mirrors, servers, and profiles do not apply. `maze` refuses a command, and
-a `MAVEN_ARGS`, with Maven 4's `--install-settings` or `--project-settings`,
-because packages could then come from another server. It does not see these
-options in `.mvn/maven.config`, where Maven 4 follows `--project-settings`:
-remove it there.
+a `MAVEN_ARGS`, with Maven 4's `-is` (`--install-settings`) or `-ps`
+(`--project-settings`), because packages could then come from another server. It does not see these
+options in a project's `.mvn/maven.config`, where Maven 4 follows `-ps`
+(`--project-settings`): remove it there.
 
 `<proxies>` in any `settings.xml` do not apply either. Name a proxy to Java
 instead. Maven 3.9 reads it with the third option here, Maven 4
