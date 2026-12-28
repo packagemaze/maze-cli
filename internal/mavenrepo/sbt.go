@@ -12,9 +12,10 @@ const (
 	realm = "PackageMaze"
 )
 
-// SbtRepositories is sbt's repository list, with the Feed as the only entry.
+// SbtRepositories is sbt's repository list. The Feed is its only remote entry.
+// local is the folder on this computer that publishLocal writes to.
 func SbtRepositories(repository string) string {
-	return "[repositories]\n  " + repositoryID + ": " + repository + "\n"
+	return "[repositories]\n  local\n  " + repositoryID + ": " + repository + "\n"
 }
 
 // SbtCredentials is sbt's credentials file. sbt reads no credential from a

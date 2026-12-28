@@ -536,9 +536,16 @@ maze auth exec --feed <organization>/<feed> --purpose install -- cs fetch <group
 
 In Maven, the Feed is the mirror of every repository, so `pom.xml` needs no
 change. The private `settings.xml` refers to `${env.MAZE_TOKEN}`. It takes the
-place of `~/.m2/settings.xml`, of `.mvn/settings.xml`, and of one named with
-`-s`: your own mirrors, servers, profiles, and proxies do not apply. Name a
-proxy to Java instead. Maven 3.9 reads it with the third option here, Maven 4
+place of `~/.m2/settings.xml`, of the `conf/settings.xml` of the Maven
+installation, of `.mvn/settings.xml`, and of files named with `-s` or `-gs`:
+their mirrors, servers, and profiles do not apply. `maze` refuses a command, and
+a `MAVEN_ARGS`, with Maven 4's `--install-settings` or `--project-settings`,
+because packages could then come from another server. It does not see these
+options in `.mvn/maven.config`, where Maven 4 follows `--project-settings`:
+remove it there.
+
+`<proxies>` in any `settings.xml` do not apply either. Name a proxy to Java
+instead. Maven 3.9 reads it with the third option here, Maven 4
 with the fourth:
 
 ```sh
@@ -595,7 +602,8 @@ downloads Gradle itself from the address in `gradle-wrapper.properties`. The
 Gradle daemon keeps its environment, with the Token, in memory after `maze` has
 ended; on a machine that you share or reuse, pass `--no-daemon`.
 
-sbt uses only the Feed: the project's `resolvers` do not apply. To publish, set
+sbt uses only the Feed and what `publishLocal` wrote on this computer: the
+project's `resolvers` do not apply. To publish, set
 `publishTo := Some("packagemaze" at "https://pkg.packagemaze.com/<organization>/<feed>")`.
 sbt keeps one credential for a host, so download first and then publish, on the
 same machine:
@@ -693,9 +701,10 @@ RUN --mount=type=secret,id=packagemaze_maven \
 The Maven bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
 sets for a Maven Feed. Give Gradle its init script yourself:
 `gradle --no-daemon --init-script "$MAZE_GRADLE_INIT_SCRIPT" build`. The image needs Maven 3.9 or later. The bundle stops the
-step when the image's `MAVEN_ARGS` turns off Maven's certificate check; it cannot
-see the options of the commands after it. Its Token only downloads: to publish
-inside a build, set `MAZE_PUBLISH_TOKEN` from a second build secret.
+step when the image's `MAVEN_ARGS` turns off Maven's certificate check or names
+other settings; it cannot see the options of the commands after it. Its Token
+only downloads: to publish inside a build, set `MAZE_PUBLISH_TOKEN` from a
+second build secret.
 
 The bundle configures temporary package-client settings scoped to the Feed URL
 and removes the temporary directory automatically when the `RUN` shell exits.

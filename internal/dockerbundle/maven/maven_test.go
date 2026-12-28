@@ -66,6 +66,7 @@ func assertEmpty(t *testing.T, dir string) {
 func TestScriptWritesPrivateConfigurationAndRemovesIt(t *testing.T) {
 	output, temporary, err := runScript(t, "-T 4", `
 set -- $MAVEN_ARGS
+echo "THIRD=$3 EMPTY=$(tail -n 1 "$4")"
 echo "FIRST=$1 LAST=$(echo "$MAVEN_ARGS" | rev | cut -c1-4 | rev)"
 cat "$2" "$COURSIER_CREDENTIALS" "$COURSIER_MIRRORS"
 echo "MODES=$(ls -l "$2" "$COURSIER_CREDENTIALS" "$COURSIER_MIRRORS" | cut -c1-10 | tr '\n' ' ')"
@@ -76,6 +77,7 @@ echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 b
 		t.Fatalf("script failed: %v\n%s", err, output)
 	}
 	for _, want := range []string{
+		"THIRD=-gs EMPTY=<settings/>\n",
 		"FIRST=-s LAST=-T 4\n",
 		"<password>${env.MAZE_TOKEN}</password>",
 		"packagemaze.password=" + token + "\n",
@@ -85,7 +87,7 @@ echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 b
 		"HOLDING=credentials.properties sbt-credentials \n",
 		"new URI('https://pkg.packagemaze.com/acme/jvm')",
 		"realm=PackageMaze\nhost=pkg.packagemaze.com\nuser=__token__\npassword=" + token + "\n",
-		"[repositories]\n  packagemaze: https://pkg.packagemaze.com/acme/jvm\n",
+		"[repositories]\n  local\n  packagemaze: https://pkg.packagemaze.com/acme/jvm\n",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("output is missing %q:\n%s", want, output)
@@ -94,12 +96,19 @@ echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 b
 	assertEmpty(t, temporary)
 }
 
-func TestScriptStopsWhenTheImageTurnsOffTheCertificateCheck(t *testing.T) {
-	output, temporary, err := runScript(t, "-Daether.connector.https.securityMode=insecure", "echo RAN")
-	if err == nil || strings.Contains(output, "RAN") || !strings.Contains(output, "certificate") {
-		t.Errorf("err = %v, output = %s", err, output)
+func TestScriptStopsWhenTheImagesMavenArgsBypassTheFeed(t *testing.T) {
+	for mavenArgs, want := range map[string]string{
+		"-Daether.connector.https.securityMode=insecure": "certificate",
+		"-ps corp.xml":                      "other settings",
+		"-T 4 --install-settings=corp.xml":  "other settings",
+		"-Dmaven.project.settings=corp.xml": "other settings",
+	} {
+		output, temporary, err := runScript(t, mavenArgs, "echo RAN")
+		if err == nil || strings.Contains(output, "RAN") || !strings.Contains(output, want) {
+			t.Errorf("%s: err = %v, output = %s", mavenArgs, err, output)
+		}
+		assertEmpty(t, temporary)
 	}
-	assertEmpty(t, temporary)
 }
 
 func TestScriptRemovesConfigurationWhenTheWrappedCommandFails(t *testing.T) {

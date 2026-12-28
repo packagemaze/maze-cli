@@ -41,6 +41,7 @@ const (
 	CoursierMirrorsEnv     = "COURSIER_MIRRORS"
 
 	SettingsFile            = "settings.xml"
+	EmptySettingsFile       = "empty-settings.xml"
 	CoursierCredentialsFile = "credentials.properties"
 	CoursierMirrorsFile     = "mirror.properties"
 
@@ -96,6 +97,14 @@ func Settings(repository string) string {
 `
 }
 
+// EmptySettings takes the place of the settings of the Maven installation and,
+// in Maven 4, of the project. Maven merges those with the user's settings and
+// prefers a mirror that names a repository's exact ID over a mirror of every
+// repository, so one for central in either file would win over the Feed.
+const EmptySettings = `<?xml version="1.0" encoding="UTF-8"?>
+<settings/>
+`
+
 // tlsPins hold Maven's check of the server's certificate on. Without them
 // MAVEN_OPTS or a file under .mvn could turn it off. Each version has its own
 // name for the switch, and each also takes it with a repository ID at the end,
@@ -113,11 +122,12 @@ var tlsPins = []string{
 	"-Dmaven.resolver.transport=auto",
 }
 
-// MavenArgs is the value of MAVEN_ARGS that makes Maven read settingsPath,
-// already quoted for the shell that expands it. The inherited value goes after
-// it.
-func MavenArgs(settingsPath string) string {
-	return "-s " + settingsPath + " " + strings.Join(tlsPins, " ")
+// MavenArgs is the value of MAVEN_ARGS that makes Maven read settingsPath and
+// no other settings. Both paths are already quoted for the shell that expands
+// them. Maven 3.9 ignores maven.project.settings, and has no such file. The
+// inherited value goes after it.
+func MavenArgs(settingsPath string, emptyPath string) string {
+	return "-s " + settingsPath + " -gs " + emptyPath + " -Dmaven.project.settings=" + emptyPath + " " + strings.Join(tlsPins, " ")
 }
 
 // insecureSwitch matches a -D or --define of a property that turns off part of
@@ -137,6 +147,55 @@ func RefuseInsecure(where string, arguments ...string) error {
 	}
 	name, _, _ := strings.Cut(found[1], "=")
 	return fmt.Errorf("%s sets %s, which turns off Maven's check of the server's certificate: the Token could go to a server that only pretends to be the Feed. Remove it", where, strings.Trim(name, " \t\r\n\"'"))
+}
+
+// RefuseOtherSettings refuses the Maven 4 options that name an installation's or
+// a project's settings: they win over MAVEN_ARGS, and a mirror in such a file
+// can win over the Feed. It looks at the options of every mvn in the arguments,
+// so it also finds one inside a command given to a shell.
+func RefuseOtherSettings(where string, arguments ...string) error {
+	commands := strings.FieldsFunc(strings.Join(arguments, " "), func(char rune) bool { return strings.ContainsRune(";&|\n", char) })
+	for _, command := range commands {
+		isMaven, define := false, false
+		for _, word := range strings.Fields(command) {
+			word = strings.Trim(word, "\"'`()$")
+			if !isMaven {
+				isMaven = isMavenCommand(word)
+				continue
+			}
+			if option := settingsOption(word, define); option != "" {
+				return fmt.Errorf("%s has %s, which gives Maven other settings than the Feed's: packages could come from another server. Remove it", where, option)
+			}
+			define = word == "-D" || word == "--define"
+		}
+	}
+	return nil
+}
+
+func isMavenCommand(word string) bool {
+	name := strings.ToLower(word[strings.LastIndexAny(word, `/\`)+1:])
+	name = strings.TrimSuffix(name, ".cmd")
+	return name == "mvn" || name == "mvnw"
+}
+
+// settingsOption returns the option if it names a settings file for Maven 4.
+// Maven takes a long option with one dash or two, and any beginning of its name
+// that fits no other option. defined says that the word before was -D.
+func settingsOption(word string, defined bool) string {
+	name, _, _ := strings.Cut(word, "=")
+	property := strings.TrimPrefix(strings.TrimPrefix(name, "--define"), "-D")
+	if property == "maven.project.settings" && (defined || property != name) {
+		return "-D" + property
+	}
+	if name == "-is" || name == "-ps" {
+		return name
+	}
+	long := strings.TrimPrefix(strings.TrimPrefix(name, "-"), "-")
+	if long != name && (len(long) >= len("in") && strings.HasPrefix("install-settings", long) ||
+		len(long) >= len("project-") && strings.HasPrefix("project-settings", long)) {
+		return name
+	}
+	return ""
 }
 
 // CheckMavenVersion refuses a Maven that does not read MAVEN_ARGS. It would

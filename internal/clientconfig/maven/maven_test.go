@@ -56,7 +56,7 @@ func TestContributorConfiguresMavenAndCoursier(t *testing.T) {
 			t.Errorf("%s holds the Token", v.Name)
 		}
 	}
-	if args := set["MAVEN_ARGS"]; !strings.HasPrefix(args, "-s "+filepath.Join("private", "maven", "settings.xml")+" ") || !strings.HasSuffix(args, " -T 4 -s mine.xml") {
+	if args := set["MAVEN_ARGS"]; !strings.HasPrefix(args, "-s "+filepath.Join("private", "maven", "settings.xml")+" -gs "+filepath.Join("private", "maven", "empty-settings.xml")+" ") || !strings.HasSuffix(args, " -T 4 -s mine.xml") {
 		t.Errorf("MAVEN_ARGS = %s", args)
 	}
 	if set["COURSIER_REPOSITORIES"] != "https://pkg.packagemaze.com/acme/jvm" ||
@@ -64,7 +64,7 @@ func TestContributorConfiguresMavenAndCoursier(t *testing.T) {
 		set["COURSIER_MIRRORS"] != filepath.Join("private", "coursier", "mirror.properties") {
 		t.Errorf("set = %v", set)
 	}
-	if len(files) != 6 || strings.Contains(files["maven/settings.xml"], token) || !strings.Contains(files["coursier/credentials.properties"], token) {
+	if len(files) != 7 || strings.Contains(files["maven/settings.xml"], token) || !strings.Contains(files["coursier/credentials.properties"], token) {
 		t.Errorf("files = %v", files)
 	}
 }
@@ -80,6 +80,8 @@ func TestContributorRefusesBeforeItWritesAnything(t *testing.T) {
 		"not a Maven Feed URL":     {[]clientconfig.Feed{mavenFeed(t, "acme/jvm/maven2")}, invocation("", "", "mvn")},
 		"the command sets":         {one, invocation("", "", "mvn", insecure)},
 		"MAVEN_ARGS sets":          {one, invocation(insecure, "", "mvn")},
+		"the command has -ps":      {one, invocation("", "", "mvn", "-ps", "corp.xml")},
+		"MAVEN_ARGS has -is":       {one, invocation("-T 4 -is corp.xml", "", "mvn")},
 		"Maven 3.8.7 does not":     {one, invocation("", "3.8.7", filepath.Join("opt", "mvn"), "verify")},
 	} {
 		files := recordedFiles{}

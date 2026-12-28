@@ -46,6 +46,8 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 		if err := errors.Join(
 			mavenrepo.RefuseInsecure("the command", invocation.Command...),
 			mavenrepo.RefuseInsecure(mavenrepo.MavenArgsEnv, inherited),
+			mavenrepo.RefuseOtherSettings("the command", invocation.Command...),
+			mavenrepo.RefuseOtherSettings(mavenrepo.MavenArgsEnv, "mvn", inherited),
 			checkVersion(invocation),
 		); err != nil {
 			return clientconfig.Contribution{}, err
@@ -55,6 +57,14 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 			return clientconfig.Contribution{}, err
 		}
 		quoted, err := quoteForScript(settings, filepath.Separator == '\\')
+		if err != nil {
+			return clientconfig.Contribution{}, err
+		}
+		empty, err := request.Files.Write("maven/"+mavenrepo.EmptySettingsFile, []byte(mavenrepo.EmptySettings))
+		if err != nil {
+			return clientconfig.Contribution{}, err
+		}
+		quotedEmpty, err := quoteForScript(empty, filepath.Separator == '\\')
 		if err != nil {
 			return clientconfig.Contribution{}, err
 		}
@@ -86,7 +96,7 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 		arguments, notices := gradle(invocation, initScript, request.Feeds[0].Reference)
 		notices = append(notices, publishNotice(invocation)...)
 		return clientconfig.Contribution{Arguments: arguments, Notices: notices, Set: []clientconfig.Var{
-			{Name: mavenrepo.MavenArgsEnv, Value: strings.TrimSpace(mavenrepo.MavenArgs(quoted) + " " + inherited)},
+			{Name: mavenrepo.MavenArgsEnv, Value: strings.TrimSpace(mavenrepo.MavenArgs(quoted, quotedEmpty) + " " + inherited)},
 			{Name: mavenrepo.CoursierRepositoryEnv, Value: repository},
 			{Name: mavenrepo.CoursierCredentialsEnv, Value: fileURL(credentials)},
 			{Name: mavenrepo.CoursierMirrorsEnv, Value: mirrors},

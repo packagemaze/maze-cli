@@ -20,7 +20,7 @@ const (
 // Coursier, and sbt to a temporary directory only its owner can open, exports the variables
 // that name them, and removes the directory when the Dockerfile RUN shell
 // exits. It stops before that when the image's MAVEN_ARGS turns off Maven's
-// certificate check.
+// certificate check or names other settings.
 func Render(req dockerbundle.Request) (string, error) {
 	repository, err := mavenrepo.RepositoryURL(req.Feed.BaseURL)
 	if err != nil {
@@ -35,10 +35,18 @@ func Render(req dockerbundle.Request) (string, error) {
     ;;
 esac
 `)
+	b.WriteString(`case " ${MAVEN_ARGS:-}" in
+  *" -is "* | *" -ps "* | *" -install-s"* | *" --install-s"* | *" -project-s"* | *" --project-s"* | *maven.project.settings*)
+    echo "MAVEN_ARGS gives Maven other settings than the Feed's; remove that option" >&2
+    return 1
+    ;;
+esac
+`)
 	b.WriteString(dockerbundle.CleanupPreamble(configDirVar))
 	b.WriteString("(\n  umask 077\n")
 	for _, file := range [][2]string{
 		{mavenrepo.SettingsFile, mavenrepo.Settings(repository)},
+		{mavenrepo.EmptySettingsFile, mavenrepo.EmptySettings},
 		{mavenrepo.CoursierCredentialsFile, mavenrepo.CoursierCredentials(req.Feed.BaseURL, req.Token)},
 		{mavenrepo.CoursierMirrorsFile, mavenrepo.CoursierMirrors(repository)},
 		{mavenrepo.GradleInitScriptFile, mavenrepo.GradleInitScript(repository)},
@@ -49,7 +57,7 @@ esac
 	}
 	b.WriteString(")\n")
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.TokenEnv, dockerbundle.ShellQuote(req.Token))
-	fmt.Fprintf(&b, "export %s=\"%s${MAVEN_ARGS:+ $MAVEN_ARGS}\"\n", mavenrepo.MavenArgsEnv, mavenrepo.MavenArgs("$"+configDirVar+"/"+mavenrepo.SettingsFile))
+	fmt.Fprintf(&b, "export %s=\"%s${MAVEN_ARGS:+ $MAVEN_ARGS}\"\n", mavenrepo.MavenArgsEnv, mavenrepo.MavenArgs("$"+configDirVar+"/"+mavenrepo.SettingsFile, "$"+configDirVar+"/"+mavenrepo.EmptySettingsFile))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierRepositoryEnv, dockerbundle.ShellQuote(repository))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierCredentialsEnv, path(mavenrepo.CoursierCredentialsFile))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierMirrorsEnv, path(mavenrepo.CoursierMirrorsFile))

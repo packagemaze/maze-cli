@@ -57,8 +57,8 @@ func TestSettingsMirrorEveryRepositoryAndReferToTheToken(t *testing.T) {
 }
 
 func TestMavenArgsNameTheSettingsFirstAndPinTheCertificateCheck(t *testing.T) {
-	got := MavenArgs("/private/settings.xml")
-	if !strings.HasPrefix(got, "-s /private/settings.xml ") {
+	got := MavenArgs("/private/settings.xml", "/private/empty.xml")
+	if !strings.HasPrefix(got, "-s /private/settings.xml -gs /private/empty.xml -Dmaven.project.settings=/private/empty.xml ") {
 		t.Errorf("args = %s", got)
 	}
 	for _, pin := range []string{
@@ -105,6 +105,58 @@ func TestRefuseInsecure(t *testing.T) {
 		if err := RefuseInsecure("the command", arguments...); err != nil {
 			t.Errorf("%q: err = %v", arguments, err)
 		}
+	}
+}
+
+func TestEmptySettingsHasNothingToMerge(t *testing.T) {
+	var parsed struct {
+		XMLName xml.Name `xml:"settings"`
+		Content string   `xml:",innerxml"`
+	}
+	if err := xml.Unmarshal([]byte(EmptySettings), &parsed); err != nil || parsed.Content != "" {
+		t.Errorf("settings = %+v, err = %v", parsed, err)
+	}
+}
+
+func TestRefuseOtherSettings(t *testing.T) {
+	for _, arguments := range [][]string{
+		{"mvn", "-is", "corp.xml", "verify"},
+		{"mvn", "verify", "-ps", "corp.xml"},
+		{"mvn", "--install-settings", "corp.xml"},
+		{"mvn", "--install-settings=corp.xml"},
+		{"mvn", "-install-settings", "corp.xml"},
+		{"mvn", "--install-set", "corp.xml"},
+		{"mvn", "--project-settings", "corp.xml"},
+		{"mvn", "--project-settings=corp.xml"},
+		{"mvn", "--project-s=corp.xml"},
+		{"mvn", "-Dmaven.project.settings=corp.xml"},
+		{"mvn", "-D", "maven.project.settings=corp.xml"},
+		{"mvn", "--define", "maven.project.settings=corp.xml"},
+		{"./mvnw", "-ps", "corp.xml"},
+		{`C:\maven\bin\mvn.cmd`, "-ps", "corp.xml"},
+		{"sh", "-c", `cd app && /opt/maven/bin/mvn "-ps" corp.xml verify`},
+	} {
+		if err := RefuseOtherSettings("the command", arguments...); err == nil || !strings.Contains(err.Error(), "another server") {
+			t.Errorf("%q: err = %v", arguments, err)
+		}
+	}
+	for _, arguments := range [][]string{
+		nil,
+		{"mvn", "verify", "-pl", "app", "--projects", "app", "-P", "ps", "install"},
+		{"mvn", "-s", "mine.xml", "-gs", "corp.xml"},
+		{"mvn", "-Dinstall-settings=x"},
+		{"sh", "-c", "mvn verify && other -ps x"},
+		{"docker", "ps", "-ps"},
+	} {
+		if err := RefuseOtherSettings("the command", arguments...); err != nil {
+			t.Errorf("%q: err = %v", arguments, err)
+		}
+	}
+}
+
+func TestSbtRepositoriesHaveOneRemoteEntry(t *testing.T) {
+	if got := SbtRepositories("https://pkg.packagemaze.com/acme/jvm"); got != "[repositories]\n  local\n  packagemaze: https://pkg.packagemaze.com/acme/jvm\n" {
+		t.Errorf("repositories = %q", got)
 	}
 }
 
