@@ -514,24 +514,16 @@ command starts keep its environment, with the Token, in memory after `maze` has
 ended. On a machine that you share or reuse, stop that with `dotnet restore
 --disable-build-servers`, which `dotnet build` accepts too.
 
-For a Maven Feed it configures Maven 3.9 or later, Gradle, Coursier (`cs`), and
-sbt:
+For a Maven Feed it configures Maven 3.9 or later and Gradle:
 
 ```sh
 maze auth exec --feed <organization>/<feed> --purpose install -- mvn verify
 maze auth exec --feed <organization>/<feed> --purpose install -- ./gradlew build
-maze auth exec --feed <organization>/<feed> --purpose install -- sbt compile
-maze auth exec --feed <organization>/<feed> --purpose install -- cs fetch <group>:<artifact>:<version>
 ```
 
 | Variable | Value |
 | --- | --- |
 | `MAVEN_ARGS` | `-s` with a private `settings.xml`, options that keep Maven's certificate check on, then your own `MAVEN_ARGS` |
-| `COURSIER_REPOSITORIES` | the Feed URL |
-| `COURSIER_CREDENTIALS` | a private file with the Token, for the Feed's host over `https` only |
-| `COURSIER_MIRRORS` | a private file that sends Maven Central's addresses to the Feed |
-| `SBT_OPTS` | your own `SBT_OPTS`, then options that make a private repository list the only one |
-| `SBT_CREDENTIALS` | a private file with the Token, for the Feed's host |
 | `MAZE_GRADLE_INIT_SCRIPT` | a private Gradle init script |
 
 In Maven, the Feed is the mirror of every repository, so `pom.xml` needs no
@@ -540,9 +532,9 @@ place of `~/.m2/settings.xml`, of the `conf/settings.xml` of the Maven
 installation, of `.mvn/settings.xml`, and of files named with `-s` or `-gs`:
 their mirrors, servers, and profiles do not apply. `maze` refuses a command, and
 a `MAVEN_ARGS`, with Maven 4's `-is` (`--install-settings`) or `-ps`
-(`--project-settings`), because packages could then come from another server. It does not see these
-options in a project's `.mvn/maven.config`, where Maven 4 follows `-ps`
-(`--project-settings`): remove it there.
+(`--project-settings`), because packages could then come from another server. It
+does not see these options in a project's `.mvn/maven.config`, where Maven 4
+follows `-ps` (`--project-settings`): remove it there.
 
 `<proxies>` in any `settings.xml` do not apply either. Name a proxy to Java
 instead. Maven 3.9 reads it with the third option here, Maven 4
@@ -602,38 +594,27 @@ downloads Gradle itself from the address in `gradle-wrapper.properties`. The
 Gradle daemon keeps its environment, with the Token, in memory after `maze` has
 ended; on a machine that you share or reuse, pass `--no-daemon`.
 
-sbt uses only the Feed and what `publishLocal` wrote on this computer: the
-project's `resolvers` do not apply. To publish, set
-`publishTo := Some("packagemaze" at "https://pkg.packagemaze.com/<organization>/<feed>")`.
-sbt keeps one credential for a host, so download first and then publish, on the
-same machine:
+sbt and Coursier read from the Feed too, through variables that `maze` sets.
 
-```sh
-maze auth exec --feed <organization>/<feed> --purpose install -- sbt compile
-maze auth exec --feed <organization>/<feed> --purpose publish -- sbt publish
-```
-
-Coursier still uses a repository that you add with `-r`. A command takes one
+A command takes one
 Maven Feed; it can be combined with Feeds of other Artifact Protocols.
 
 The command sees the Token as `MAZE_TOKEN` too. The Token is never printed
-and never put in an argument. Only the credentials files for Coursier and sbt,
-written for a Maven Feed, hold it: the npm user config references `${MAZE_TOKEN}`, and the
+and never put in an argument. Only private credentials files, written for a
+Maven Feed, hold it: the npm user config references `${MAZE_TOKEN}`, and the
 `NuGet.Config` references `%MAZE_TOKEN%`.
 `maze auth exec` never sets `cafile` or `cert` and never changes your own
 configuration files. `--verbose` names the Feeds and the variables set or
 removed, never a value.
 
 `maze` exits with the command's exit status. It removes the directory when the
-command ends, fails, or stops on a signal: `SIGINT`, `SIGTERM`, and `SIGHUP`
-are passed to the command, and a command a signal stopped exits with 128 plus
-the signal number. A `SIGKILL` leaves the directory behind, named
-`maze-exec-` and a number, in the system's temporary directory. For a Maven Feed
-it then still holds the Token, in `coursier/credentials.properties` and
-`sbt/credentials`, which only you can read: delete it. A Feed of any other
+command ends, fails, or stops on a signal: `SIGINT`, `SIGTERM`, and `SIGHUP` are
+passed to the command, and a command a signal stopped exits with 128 plus the
+signal number. A `SIGKILL` leaves the directory behind, named `maze-exec-` and a
+number, in the system's temporary directory. For a Maven Feed it then still
+holds the Token, in files that only you can read: delete it. A Feed of any other
 Artifact Protocol, a `--format`, or a missing command fails before anything
-runs. Bun, Poetry, PDM, and PyPI publishing tools are
-not configured.
+runs. Bun, Poetry, PDM, and PyPI publishing tools are not configured.
 
 ## Docker BuildKit Secret Bundle
 
