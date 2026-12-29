@@ -35,8 +35,8 @@ func Render(req dockerbundle.Request) (string, error) {
     ;;
 esac
 `)
-	b.WriteString(`case " ${MAVEN_ARGS:-}" in
-  *" -is "* | *" -ps "* | *" -install-s"* | *" --install-s"* | *" -project-s"* | *" --project-s"* | *maven.project.settings*)
+	b.WriteString(`case "$(printf ' %s ' "${MAVEN_ARGS:-}" | tr '\t\n' '  ')" in
+  *" -is "* | *" -is="* | *" -ps "* | *" -ps="* | *" -in"* | *" --in"* | *" -project-"* | *" --project-"* | *maven.project.settings*)
     echo "MAVEN_ARGS gives Maven other settings than the Feed's; remove that option" >&2
     return 1
     ;;
@@ -59,6 +59,8 @@ esac
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.TokenEnv, dockerbundle.ShellQuote(req.Token))
 	fmt.Fprintf(&b, "export %s=\"%s${MAVEN_ARGS:+ $MAVEN_ARGS}\"\n", mavenrepo.MavenArgsEnv, mavenrepo.MavenArgs("$"+configDirVar+"/"+mavenrepo.SettingsFile, "$"+configDirVar+"/"+mavenrepo.EmptySettingsFile))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierRepositoryEnv, dockerbundle.ShellQuote(repository))
+	// Coursier also takes file:, but reads that as a URL: a directory with a
+	// blank or a % in its name would need escaping, which a path does not.
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierCredentialsEnv, path(mavenrepo.CoursierCredentialsFile))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierMirrorsEnv, path(mavenrepo.CoursierMirrorsFile))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.GradleInitScriptEnv, path(mavenrepo.GradleInitScriptFile))

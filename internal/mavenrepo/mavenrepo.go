@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf16"
 
@@ -151,23 +152,50 @@ func RefuseInsecure(where string, arguments ...string) error {
 
 // RefuseOtherSettings refuses the Maven 4 options that name an installation's or
 // a project's settings: they win over MAVEN_ARGS, and a mirror in such a file
-// can win over the Feed. It looks at the options of every mvn in the arguments,
-// so it also finds one inside a command given to a shell.
-func RefuseOtherSettings(where string, arguments ...string) error {
-	commands := strings.FieldsFunc(strings.Join(arguments, " "), func(char rune) bool { return strings.ContainsRune(";&|\n", char) })
-	for _, command := range commands {
-		isMaven, define := false, false
-		for _, word := range strings.Fields(command) {
-			word = strings.Trim(word, "\"'`()$")
-			if !isMaven {
-				isMaven = isMavenCommand(word)
-				continue
-			}
-			if option := settingsOption(word, define); option != "" {
-				return fmt.Errorf("%s has %s, which gives Maven other settings than the Feed's: packages could come from another server. Remove it", where, option)
-			}
-			define = word == "-D" || word == "--define"
+// can win over the Feed. When the command is mvn, every argument is Maven's.
+// Otherwise it looks at the options of every mvn in the arguments, so it also
+// finds one inside a command given to a shell.
+func RefuseOtherSettings(command ...string) error {
+	const where = "the command"
+	if len(command) == 0 {
+		return nil
+	}
+	if isMavenCommand(command[0]) {
+		return refuseSettingsOptions(where, command[1:])
+	}
+	parts := strings.FieldsFunc(strings.Join(command, " "), func(char rune) bool { return strings.ContainsRune(";&|\n", char) })
+	for _, part := range parts {
+		words := strings.Fields(part)
+		for index, word := range words {
+			words[index] = strings.Trim(word, "\"'`()$")
 		}
+		if maven := slices.IndexFunc(words, isMavenCommand); maven >= 0 {
+			if err := refuseSettingsOptions(where, words[maven+1:]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// RefuseOtherSettingsInArgs does the same for a value of MAVEN_ARGS. All of it
+// is arguments of Maven, which a shell splits at blanks and nowhere else. On
+// Windows, mvn.cmd also takes them in quotes.
+func RefuseOtherSettingsInArgs(value string) error {
+	arguments := strings.Fields(value)
+	for index, argument := range arguments {
+		arguments[index] = strings.Trim(argument, `"`)
+	}
+	return refuseSettingsOptions(MavenArgsEnv, arguments)
+}
+
+func refuseSettingsOptions(where string, arguments []string) error {
+	define := false
+	for _, argument := range arguments {
+		if option := settingsOption(argument, define); option != "" {
+			return fmt.Errorf("%s has %s, which gives Maven other settings than the Feed's: packages could come from another server. Remove it", where, option)
+		}
+		define = argument == "-D" || argument == "--define"
 	}
 	return nil
 }
