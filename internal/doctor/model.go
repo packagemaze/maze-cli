@@ -22,6 +22,8 @@ const (
 	ProtocolNpm     ArtifactProtocol = "npm"
 	ProtocolPyPI    ArtifactProtocol = "pypi"
 	ProtocolHex     ArtifactProtocol = "hex"
+	ProtocolNuGet   ArtifactProtocol = "nuget"
+	ProtocolMaven   ArtifactProtocol = "maven"
 	ProtocolUnknown ArtifactProtocol = ""
 )
 
@@ -73,6 +75,11 @@ func (f Feed) HexAPIURL() string {
 
 func (f Feed) HexPublicKeyURL() string {
 	return f.BaseURL + "public_key"
+}
+
+// NuGetServiceIndexURL is the Feed as a NuGet package source.
+func (f Feed) NuGetServiceIndexURL() string {
+	return f.BaseURL + "v3/index.json"
 }
 
 // Declaration is one place a package client is told where to install from or
@@ -141,8 +148,9 @@ type Report struct {
 	NextStep      string        `json:"next_step"`
 	Docs          []string      `json:"docs"`
 
-	// hex says Hex files or settings were read.
-	hex bool
+	// projectRead says files of a client were read that can have findings even
+	// when no Feed is in effect.
+	projectRead bool
 }
 
 func (r Report) Failed() bool {

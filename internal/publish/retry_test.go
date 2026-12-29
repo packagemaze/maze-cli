@@ -82,7 +82,7 @@ func (s *scriptedPackageMaze) client() *HTTPClient {
 
 func (s *scriptedPackageMaze) wait(ctx context.Context, timeoutSeconds int) (PublishSessionStatusResponse, error) {
 	client := s.client()
-	return waitForStatus(ctx, client, retryToken, WaitInstruction{URL: retryStatusURL, IntervalSeconds: 5, TimeoutSeconds: timeoutSeconds}, client.pace)
+	return waitForStatus(ctx, client, retryToken, WaitInstruction{URL: retryStatusURL, IntervalSeconds: 5, TimeoutSeconds: timeoutSeconds}, client.pace, sessionFinished)
 }
 
 func rateLimited(retryAfter string) answer {
@@ -336,7 +336,7 @@ func TestWaitForStatusStopsAtOnceOnAFinalFailure(t *testing.T) {
 		server := &scriptedPackageMaze{answers: []answer{{status: http.StatusOK, body: readyBody}}}
 		client := server.client()
 		for _, statusURL := range []string{"http://pkg.packagemaze.com/status", "https://elsewhere.example/status"} {
-			_, err := waitForStatus(context.Background(), client, retryToken, WaitInstruction{URL: statusURL}, client.pace)
+			_, err := waitForStatus(context.Background(), client, retryToken, WaitInstruction{URL: statusURL}, client.pace, sessionFinished)
 			if err == nil || len(server.bodies) != 0 || len(server.sleeps) != 0 {
 				t.Fatalf("%s: err = %v, requests = %d, sleeps = %v", statusURL, err, len(server.bodies), server.sleeps)
 			}

@@ -266,9 +266,11 @@ func newPublishCommand(authDeps auth.Dependencies, publishDeps publishcmd.Depend
 	command := &cobra.Command{
 		Use:   "publish [paths...] --feed <organization/feed>",
 		Short: "Publish artifacts to a PackageMaze Feed",
-		Long:  "Publish artifacts by asking PackageMaze for a backend-steered plan, uploading bytes, and waiting for Publish Finalization.",
+		Long:  "Publish artifacts by asking PackageMaze for a backend-steered plan, uploading bytes, and waiting for Publish Finalization. For a Maven Feed, name one folder with the layout of a Maven repository.",
 		Example: "  maze publish dist/* --feed your-org/your-feed\n" +
-			"  maze publish ./package-1.0.0.tgz --feed your-org/your-feed --json",
+			"  maze publish ./package-1.0.0.tgz --feed your-org/your-feed --json\n" +
+			"  maze publish bin/Release/*.nupkg --feed your-org/your-nuget-feed\n" +
+			"  maze publish target/staging --feed your-org/your-maven-feed",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runDeps := publishDeps
@@ -292,7 +294,7 @@ func newPublishCommand(authDeps auth.Dependencies, publishDeps publishcmd.Depend
 			}
 			result, resolved, err := publishcmd.Run(cmd.Context(), config, args, runDeps, cmd.ErrOrStderr())
 			if err != nil {
-				if result.PublishSessionID != "" && resolved.FormatValue == publishcmd.FormatJSON {
+				if (result.PublishSessionID != "" || len(result.Artifacts) > 0) && resolved.FormatValue == publishcmd.FormatJSON {
 					_ = publishcmd.Write(result, resolved.FormatValue, cmd.OutOrStdout())
 				}
 				return err
@@ -326,7 +328,7 @@ func newDoctorCommand(authDeps auth.Dependencies, doctorDeps doctor.Dependencies
 	command := &cobra.Command{
 		Use:   "doctor",
 		Short: "Diagnose a repository's PackageMaze setup without changing it",
-		Long: "Read the repository's package-client configuration (.npmrc, .yarnrc.yml, bunfig.toml, pnpm-workspace.yaml, package.json, requirements files, pip.conf, pyproject.toml, uv.toml, Pipfile, mix.exs, mix.lock, rebar.config, and GitHub workflows using packagemaze/setup-maze or Hex settings), " +
+		Long: "Read the repository's package-client configuration (.npmrc, .yarnrc.yml, bunfig.toml, pnpm-workspace.yaml, package.json, requirements files, pip.conf, pyproject.toml, uv.toml, Pipfile, mix.exs, mix.lock, rebar.config, NuGet.Config, MSBuild project files, pom.xml, settings.xml, .mvn, Gradle build scripts, gradle.properties, and GitHub workflows using packagemaze/setup-maze or Hex settings), " +
 			"say which PackageMaze Feed it points at or that none does, and check each setting's shape against the Feed's URLs.\n\n" +
 			"With a Token (MAZE_TOKEN, or a profile maze auth login saved), make one read-only request per Feed to prove the Token is accepted for reads. " +
 			"The command writes nothing, prints no Token value, and contacts only the PackageMaze Package Client Domain. It exits non-zero only when a check failed.",

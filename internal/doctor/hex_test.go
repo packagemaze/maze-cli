@@ -206,7 +206,7 @@ func TestExplicitFeedCountsAsHexOnlyWhenAccepted(t *testing.T) {
 		"refused":  {ProbeResult{Outcome: ProbeTokenRejected, StatusCode: 401}, "feed_not_found"},
 		"paused":   {ProbeResult{Outcome: ProbeTokenPaused, StatusCode: 403, Reason: "Sign in."}, "read_token_paused"},
 	} {
-		prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: missing, ProtocolHex: test.hex}}
+		prober := &fakeProber{results: map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: missing, ProtocolNuGet: missing, ProtocolMaven: missing, ProtocolHex: test.hex}}
 		report := runDoctor(t, Config{Dir: writeFixture(t, nil), Feed: "acme/hex"}, map[string]string{"MAZE_TOKEN": "pm_live_secret"}, prober)
 		if got := codes(report); !strings.Contains(strings.Join(got, " "), test.code) {
 			t.Fatalf("%s: checks = %v", name, got)

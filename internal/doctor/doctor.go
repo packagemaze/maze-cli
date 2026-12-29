@@ -132,7 +132,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 	checks = append(checks, crossChecks(feeds, scan)...)
 	results := lookUpTokens(resolved, feeds, deps)
 	resolved.Tokens = tokenValues(results)
-	token := readTokenStatus(deps.Env, resolved.TokenEnv, results, feeds)
+	token := readTokenStatus(deps.Env, resolved.TokenEnv, results, feeds, scan.nugetFeedSources)
 	checks = append(checks, tokenChecks(token, results, feeds)...)
 
 	notChecked := project.notes
@@ -172,7 +172,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 		Checks:        checks,
 		NotChecked:    notChecked,
 		Docs:          []string{DocsFixAFailingInstall, DocsAgentQuickstart},
-		hex:           scan.hex,
+		projectRead:   scan.hex || scan.nuget || scan.maven || scan.gradle,
 	}
 	if len(feeds) == 0 && report.Status != StatusFail {
 		report.Status = StatusNotSetUp
@@ -237,6 +237,9 @@ func scanProject(project *project, domain packageClientDomain, env ci.LookupEnv)
 	scan.merge(readWorkflows(project, domain))
 	scan.merge(readEnvironment(env, domain))
 	scan.merge(scanHex(project, domain, env))
+	scan.merge(scanNuGet(project, domain))
+	scan.merge(scanMaven(project, domain, env))
+	scan.merge(scanGradle(project, domain))
 	settleSetupMazeProtocols(scan.declarations)
 	return scan
 }
@@ -280,7 +283,7 @@ func crossChecks(feeds []FeedReport, scan *projectScan) []Check {
 	for _, feed := range feeds {
 		byProtocol[feed.Protocol] = append(byProtocol[feed.Protocol], feed)
 	}
-	for _, protocol := range []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolHex} {
+	for _, protocol := range []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolHex, ProtocolNuGet, ProtocolMaven} {
 		group := byProtocol[protocol]
 		if len(group) < 2 {
 			continue
@@ -336,8 +339,25 @@ func protocolConflictChecks(declarations []Declaration) []Check {
 	var checks []Check
 	for _, slug := range sortedKeys(sources) {
 		byProtocol := sources[slug]
-		if hex := byProtocol[ProtocolHex]; len(hex) > 0 && len(byProtocol) > 1 {
-			others := slices.Concat(byProtocol[ProtocolNpm], byProtocol[ProtocolPyPI])
+		if maven, others := byProtocol[ProtocolMaven], slices.Concat(byProtocol[ProtocolNpm], byProtocol[ProtocolPyPI], byProtocol[ProtocolHex], byProtocol[ProtocolNuGet]); len(maven) > 0 && len(others) > 0 {
+			checks = append(checks, Check{
+				Code:        "feed_protocol_conflict",
+				Status:      StatusWarning,
+				Summary:     fmt.Sprintf("Maven and Gradle (%s) and clients of another Artifact Protocol (%s) both point at Feed %s, but a Feed serves one Artifact Protocol.", strings.Join(maven, ", "), strings.Join(others, ", "), slug),
+				Remediation: "Give each Artifact Protocol its own Feed and point each client at the matching one.",
+				Feed:        slug,
+			})
+		}
+		if nuget, others := byProtocol[ProtocolNuGet], slices.Concat(byProtocol[ProtocolNpm], byProtocol[ProtocolPyPI], byProtocol[ProtocolHex]); len(nuget) > 0 && len(others) > 0 {
+			checks = append(checks, Check{
+				Code:        "feed_protocol_conflict",
+				Status:      StatusWarning,
+				Summary:     fmt.Sprintf("NuGet clients (%s) and clients of another Artifact Protocol (%s) both point at Feed %s, but a Feed serves one Artifact Protocol.", strings.Join(nuget, ", "), strings.Join(others, ", "), slug),
+				Remediation: "Give each Artifact Protocol its own Feed and point each client at the matching one.",
+				Feed:        slug,
+			})
+		}
+		if hex, others := byProtocol[ProtocolHex], slices.Concat(byProtocol[ProtocolNpm], byProtocol[ProtocolPyPI]); len(hex) > 0 && len(others) > 0 {
 			checks = append(checks, Check{
 				Code:        "feed_protocol_conflict",
 				Status:      StatusWarning,
@@ -472,11 +492,13 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 }
 
 // probeFeed probes with the protocol the configuration implies; when no client
-// file told us which, it asks as an npm client first and as a PyPI client only
-// if no npm Feed answers at that address. A Hex Feed refuses a PyPI client even
-// with a good Token, so a refusal, like no Feed, leads to a last question as a
-// Hex client. A Hex Feed never says that it does not exist, so that answer
-// counts only when the Token is accepted or paused.
+// file told us which, it asks as an npm client first. A refusal ends the search
+// there, because PackageMaze counts refused Tokens and would refuse this one for
+// any protocol; no Feed means the Token is good and the protocol another one, so
+// the PyPI, NuGet, Maven, and Hex questions follow. A Hex Feed refuses a PyPI client
+// even with a good Token, so that one refusal leads to the Hex question too. A
+// Hex Feed never says that it does not exist, so that answer counts only when
+// the Token is accepted or paused.
 func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string) (ProbeResult, ArtifactProtocol) {
 	if feed.Protocol != ProtocolUnknown {
 		return prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: feed.Protocol, Token: token}), feed.Protocol
@@ -486,6 +508,16 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 		return result, ProtocolNpm
 	}
 	result = prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolPyPI, Token: token})
+	if result.Outcome == ProbeFeedNotFound {
+		for _, protocol := range []ArtifactProtocol{ProtocolNuGet, ProtocolMaven} {
+			other := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: protocol, Token: token})
+			// HTTP 403 comes from a Feed of this protocol that knows the Token
+			// but does not let it read.
+			if other.Outcome != ProbeFeedNotFound && (other.Outcome != ProbeTokenRejected || other.StatusCode == http.StatusForbidden) {
+				return other, protocol
+			}
+		}
+	}
 	if result.Outcome == ProbeFeedNotFound || result.Outcome == ProbeTokenRejected {
 		if hex := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolHex, Token: token}); hex.Outcome == ProbeAccepted || hex.Outcome == ProbeTokenPaused {
 			return hex, ProtocolHex
@@ -496,7 +528,7 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 
 func standardNotChecked() []NotChecked {
 	return []NotChecked{
-		{Check: "user_level_client_config", Reason: "User-level client configuration (~/.npmrc, pip and uv credentials, Poetry's auth store) was not read; credentials belong there, not in the repository."},
+		{Check: "user_level_client_config", Reason: "User-level client configuration (~/.npmrc, pip and uv credentials, Poetry's auth store, the user's NuGet.Config, ~/.m2/settings.xml and conf/settings.xml of the Maven installation, ~/.gradle/gradle.properties) was not read; credentials belong there, not in the repository."},
 		{Check: "package_version_policy", Reason: "Whether a specific Package Version is held by the Minimum Age Policy, blocked by a rule, or delisted was not checked; the install error names the package, and " + DocsFixAFailingInstall + " maps it to the fix."},
 	}
 }

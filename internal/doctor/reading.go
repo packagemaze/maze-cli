@@ -9,6 +9,13 @@ type reading struct {
 	checks       []Check
 	// hex says this came from a Hex project.
 	hex bool
+	// nuget says a NuGet.Config was read, and nugetFeedSources names the package
+	// sources that are Feeds.
+	nuget            bool
+	nugetFeedSources []string
+	// maven and gradle say that such a project was read.
+	maven  bool
+	gradle bool
 }
 
 func (r *reading) declare(declaration Declaration) {
@@ -23,6 +30,10 @@ func (r *reading) merge(other reading) {
 	r.declarations = append(r.declarations, other.declarations...)
 	r.checks = append(r.checks, other.checks...)
 	r.hex = r.hex || other.hex
+	r.nuget = r.nuget || other.nuget
+	r.maven = r.maven || other.maven
+	r.gradle = r.gradle || other.gradle
+	r.nugetFeedSources = append(r.nugetFeedSources, other.nugetFeedSources...)
 }
 
 func wrongRegistryCheck(declaration Declaration, expected string, why string) Check {

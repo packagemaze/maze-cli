@@ -781,6 +781,74 @@ to fail, and again only if they fail after one that worked. A refused certificat
 or any other 4xx ends the wait. If status checks are still failing when the wait times out, the error says
 that the publish result is unknown: PackageMaze may still finish it.
 
+For .NET packages, name the `.nupkg` files:
+
+```sh
+maze publish bin/Release/*.nupkg --feed <organization>/<nuget-feed>
+```
+
+A package can have up to 1 GiB. `maze` reads the ID and version of every package
+from its `.nuspec` before it sends the first one, and sends nothing when a file
+is not a .NET package, is too large, or has the same ID and version as another.
+Symbol packages (`.snupkg`) next to them are skipped with a line on stderr.
+
+A Publish Session holds one .NET package, so several are published one after
+another, in the given order. When one fails, `maze` starts no further one, exits
+non-zero, and prints on stderr which packages are published, which one failed or
+has an unknown result, and which were not started. Packages that are published
+stay published. Run the same command again to continue, or to learn an unknown
+result: a package that already arrived is not published twice. With more than one package, JSON output
+lists every file in `artifacts`, with the state `not_started` where that applies,
+and each session in `publish_sessions`; `publish_session_id` is the last one
+started.
+
+For Maven releases, name one folder that has the layout of a Maven repository.
+Maven and Gradle both write such a folder without a further plugin.
+
+With Maven:
+
+```sh
+mvn clean
+mvn deploy -DaltDeploymentRepository=local::file:./target/staging
+maze publish target/staging --feed <organization>/<maven-feed>
+```
+
+With Gradle, add a repository to the `maven-publish` plugin, for a build with
+several projects in each of them, and run `gradle publish`:
+
+```kotlin
+publishing {
+    repositories {
+        maven { url = uri(rootProject.layout.buildDirectory.dir("staging")) }
+    }
+}
+```
+
+```sh
+maze publish build/staging --feed <organization>/<maven-feed>
+```
+
+Start with an empty folder: `maze` publishes every release in it, older ones
+included. It takes POMs, Gradle `.module` files, artifacts with and without a
+classifier, and their `.asc` signatures. It compares checksum files with their
+files and then leaves them out, together with `maven-metadata.xml`, because
+PackageMaze writes both itself.
+
+`maze` checks the whole folder before it sends anything. It stops when there is a
+snapshot, a file that belongs to no release, a symbolic link, a checksum that
+does not match, a release without a POM or with more than 96 files, a POM that names
+another release than its folder, or a file that is too large: 1 MiB for a POM,
+4 MiB for a `.module` file, 64 KiB for a signature, and 1 GiB for the others.
+
+A release is published completely or not at all. A Publish Session holds up to
+96 files, so a larger folder is split into several, always between releases.
+When releases of a session fail, `maze` still waits for the others in it, which
+stay published, and starts no further session. `maze` then exits non-zero and prints for each release
+whether it is published, failed, has an unknown result, or was not started. With
+publish approval on, each session waits for its own approval, and `maze` prints
+every link. In JSON output, `artifacts` lists every file with its state, and
+`publish_sessions` the releases of each session when there are several.
+
 On a Feed with publish approval on, a publish holds its new versions until an
 Organization Admin approves the Run that published them. `maze publish` still
 succeeds and prints, on stderr, `<name>@<version> is waiting for an
@@ -823,8 +891,10 @@ It reads the committed package-client configuration in the directory and its
 parents up to the repository root: `.npmrc`, `.yarnrc.yml`, `bunfig.toml`,
 `pnpm-workspace.yaml`, `package.json` (`publishConfig`), `requirements*.txt`,
 `pip.conf`, `pyproject.toml` (uv, Poetry, PDM), `uv.toml`, `Pipfile`,
-`mix.exs`, `mix.lock`, `rebar.config`, and `.github/workflows/*.yml` steps that
-use `packagemaze/setup-maze` or Hex settings. It also reads index variables such
+`mix.exs`, `mix.lock`, `rebar.config`, `NuGet.Config` and MSBuild project files,
+`pom.xml`, `settings.xml`, `.mvn`, Gradle build scripts, `gradle.properties`,
+and `.github/workflows/*.yml` steps that use
+`packagemaze/setup-maze` or Hex settings. It also reads index variables such
 as `PIP_INDEX_URL` and `NPM_CONFIG_REGISTRY`, and in a Hex project the `HEX_`
 variables. From those it says which Feed the repository points at, or that none does.
 
@@ -834,7 +904,7 @@ checks are Feed Doctor's vocabulary applied locally:
 
 - the URL shape each client needs: the Feed Base URL with its trailing slash
   for npm clients, the `/simple/` URL for pip, uv, Poetry, and PDM, the
-  `/legacy/` URL for publishing;
+  `/legacy/` URL for publishing, `/v3/index.json` for NuGet clients;
 - PackageMaze as the only index, with no `--extra-index-url`, supplemental
   Poetry source, non-default uv index, or scope routed elsewhere;
 - committed credentials, including the pnpm case where a committed
@@ -851,7 +921,9 @@ With a Token set, the command makes one read-only request per configured Feed,
 exactly as that Feed's package client would: `GET <Feed Base URL>-/whoami` with
 the Token as a Bearer credential for npm Feeds, `GET <Feed Base URL>simple/`
 with `__token__` Basic credentials for PyPI Feeds, `GET <Feed Base URL>public_key`
-with the Token as the whole `Authorization` value for Hex Feeds. The answer proves the Token
+with the Token as the whole `Authorization` value for Hex Feeds, `GET <Feed Base
+URL>v3/index.json` with `__token__` Basic credentials for NuGet Feeds, `GET <Feed Base URL>` with
+the same credentials for Maven Feeds. The answer proves the Token
 is accepted for reads (`read_token_ready`), rejected
 (`read_token_rejected`), paused (`read_token_paused`), or that no Feed answers
 at that address (`feed_not_found`). A refusal does not say whether the
@@ -861,6 +933,11 @@ member's own Token is paused until that member signs in through the
 Organization's identity provider once, and the report gives PackageMaze's own
 sentence saying so, on one line, with any Token value redacted. `--offline` skips the request
 and reads no saved profile unless `--profile` names one.
+
+With `--feed` and no client file that tells the Artifact Protocol, the command
+asks as each package client in turn until one is answered. It stops at the first
+refusal, except that a Hex Feed refuses a PyPI client, so it still asks as a Hex
+client after that one.
 
 ### Hex projects
 
@@ -895,6 +972,61 @@ report never says where a locked package came from. Repositories saved with
 When the Token is accepted, the report gives the `SHA256:` fingerprint of the
 Feed's public key, in the form `--fetch-public-key` expects.
 
+### .NET projects
+
+`maze doctor` reads every `NuGet.Config` from the repository root down to the
+directory, as NuGet merges them, and `Directory.Build.props`,
+`Directory.Build.targets`, `Directory.Packages.props`, and the C#, F#, and
+Visual Basic projects in the directory or in its `.sln` and `.slnx` files. It
+checks:
+
+- the package source: `<feed>/v3/index.json` over `https`;
+- where else packages can come from: a second source, `RestoreSources` or
+  `RestoreAdditionalProjectSources` in a project, or your user-level sources when
+  the file has neither `<clear />` nor a `packageSourceMapping`. Either of the
+  two keeps user-level sources out. A folder used as a source is not reported;
+- secrets in `packageSourceCredentials` and `apikeys`. A reference such as
+  `%MAZE_TOKEN%` is correct and is not reported;
+- `allowInsecureConnections` and `disableTLSCertificateValidation`, reported as
+  `insecure_connection_allowed`;
+- `signatureValidationMode` set to `require`, reported as
+  `signature_validation_blocks_packages`: NuGet then refuses unsigned packages,
+  and signed ones whose signer is not listed in `trustedSigners`.
+
+MSBuild files are programs and are never run: only literal values are read, and
+the report lists computed ones under `not_checked`.
+
+A NuGet Feed's service index also answers a Token that can only publish, so
+`read_token_ready` for a NuGet Feed does not prove Read access.
+
+### Maven and Gradle projects
+
+`maze doctor` reads the `pom.xml` files of the directory, its parents, and its
+modules, a committed `settings.xml` or `.mvn/settings.xml` or the one that
+`.mvn/maven.config` names, and the arguments in `.mvn`, `MAVEN_OPTS`, and
+`MAVEN_ARGS`. For Gradle it reads the settings and build scripts of the
+directory, its parents, and the projects it includes, and `gradle.properties`.
+It checks:
+
+- the repository address: the Feed Base URL, with or without the slash at the
+  end, over `https`;
+- where else packages can come from: other repositories, `mavenCentral()` and
+  its like, and Maven Central itself. Maven adds Central to every build and uses
+  it when the Feed does not serve a package, unless a mirror covers it or the
+  Feed's repository has the ID `central`;
+- secrets in `settings.xml`, including an `Authorization` header under
+  `httpHeaders`, in build scripts, and in `gradle.properties`, and a Token
+  anywhere in a POM or in `.mvn`. A reference such as `${env.MAZE_TOKEN}` is
+  correct and is not reported;
+- switches that turn off the certificate check, and Gradle's
+  `allowInsecureProtocol`, reported as `insecure_connection_allowed`. Maven 3.9
+  ignores `maven.wagon.http.ssl.insecure` unless the wagon transport is on, and
+  has `aether.connector.https.securityMode` instead; Maven 4 calls it
+  `aether.transport.https.securityMode`. Both take a repository ID at the end.
+
+Build scripts are programs and are never run: only literal addresses are read,
+and the report lists computed ones under `not_checked`.
+
 Security notes specific to `maze doctor`:
 
 - It never writes a file and never prints a Token value. URLs are printed
@@ -904,7 +1036,9 @@ Security notes specific to `maze doctor`:
   stacks). A URL on any other host is reported as not PackageMaze and is never
   requested.
 - It does not read user-level client configuration (`~/.npmrc`, pip or uv
-  credentials, Poetry's auth store, `~/.hex/hex.config`); the report lists that
+  credentials, Poetry's auth store, `~/.hex/hex.config`, the user's
+  `NuGet.Config`, `~/.m2/settings.xml`, `conf/settings.xml` of the Maven
+  installation, `~/.gradle/gradle.properties`); the report lists that
   under `not_checked`.
 
 ## GitHub Actions

@@ -88,13 +88,13 @@ func tokenValues(results []tokensource.Result) []string {
 	return values
 }
 
-// allHex says every configured Feed is a Hex Feed, so only a Hex client's
-// credential variable can stand in for a Token.
-func allHex(feeds []FeedReport) bool {
-	return len(feeds) > 0 && !slices.ContainsFunc(feeds, func(feed FeedReport) bool { return feed.Protocol != ProtocolHex })
+// allOf says every configured Feed serves protocol, so only a credential
+// variable of its own clients can stand in for a Token.
+func allOf(feeds []FeedReport, protocol ArtifactProtocol) bool {
+	return len(feeds) > 0 && !slices.ContainsFunc(feeds, func(feed FeedReport) bool { return feed.Protocol != protocol })
 }
 
-func readTokenStatus(env ci.LookupEnv, tokenEnv string, results []tokensource.Result, feeds []FeedReport) TokenStatus {
+func readTokenStatus(env ci.LookupEnv, tokenEnv string, results []tokensource.Result, feeds []FeedReport, nugetFeedSources []string) TokenStatus {
 	source, err := tokensource.FromEnv(env, tokenEnv)
 	var empty *tokensource.EmptyEnvError
 	status := TokenStatus{Env: tokenEnv, Present: source.Token != "", EnvEmpty: errors.As(err, &empty)}
@@ -109,13 +109,26 @@ func readTokenStatus(env ci.LookupEnv, tokenEnv string, results []tokensource.Re
 		}
 		status.Organizations = append(status.Organizations, entry)
 	}
-	credentialVariables := clientCredentialVariables
-	if allHex(feeds) {
+	var nugetVariables []string
+	for _, name := range nugetFeedSources {
+		if variable := nugetCredentialPrefix + name; !slices.Contains(nugetVariables, variable) {
+			nugetVariables = append(nugetVariables, variable)
+		}
+	}
+	credentialVariables := slices.Concat(clientCredentialVariables, nugetVariables)
+	switch {
+	case allOf(feeds, ProtocolHex):
 		credentialVariables = []string{"HEX_REPOS_KEY"}
+	case allOf(feeds, ProtocolNuGet):
+		credentialVariables = nugetVariables
+	case allOf(feeds, ProtocolMaven):
+		// Maven and Gradle take credentials from their own files; a variable
+		// has a name the project chooses.
+		credentialVariables = nil
 	}
 	for _, name := range credentialVariables {
 		if envValue(env, name) != "" {
-			status.ClientCredentials = append(status.ClientCredentials, name)
+			status.ClientCredentials = append(status.ClientCredentials, servertext.Line(name))
 		}
 	}
 	for _, variable := range environmentIndexes {
@@ -255,6 +268,10 @@ func tokenWiringHint(protocol ArtifactProtocol) string {
 		return "pip: PIP_INDEX_URL=https://__token__:${MAZE_TOKEN}@<host>/<organization>/<feed>/simple/; uv: UV_INDEX_PACKAGEMAZE_USERNAME=__token__ and UV_INDEX_PACKAGEMAZE_PASSWORD=${MAZE_TOKEN}; Poetry: poetry config http-basic.packagemaze __token__ \"${MAZE_TOKEN}\""
 	case ProtocolHex:
 		return "Mix: mix hex.repo add <name> https://<host>/<organization>/<feed>/repos/<name> --fetch-public-key <fingerprint> --auth-key \"${MAZE_TOKEN}\"; Rebar3: HEX_REPOS_KEY=${MAZE_TOKEN}, with the Feed as the only repository"
+	case ProtocolNuGet:
+		return "dotnet and nuget.exe: NuGetPackageSourceCredentials_<source name>=\"Username=__token__;Password=${MAZE_TOKEN};ValidAuthenticationTypes=Basic\""
+	case ProtocolMaven:
+		return "Maven: in ~/.m2/settings.xml, a <server> with the repository's or mirror's ID, the username __token__, and the password ${env.MAZE_TOKEN}; Gradle: credentials with the username __token__ and the password System.getenv(\"MAZE_TOKEN\")"
 	default:
 		return "see the Feed's Setup Instructions for the client's credential variable"
 	}
