@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"path"
@@ -95,6 +96,11 @@ func scanMaven(p *project, domain packageClientDomain, env ci.LookupEnv) reading
 	}
 	target := result.mavenRoutes(p, domain, repositories, mirrors)
 	result.mavenTLSChecks(target, arguments, env)
+	files := slices.Concat(settings, poms)
+	for _, list := range arguments {
+		files = append(files, list.file)
+	}
+	result.mavenTokenChecks(files)
 	return result
 }
 
@@ -191,6 +197,8 @@ func (p *project) mavenPOMs() []projectFile {
 
 type mavenArguments struct {
 	source string
+	// file is empty for arguments from the environment.
+	file   projectFile
 	values []string
 }
 
@@ -209,7 +217,7 @@ func (p *project) mavenSettings(poms []projectFile) ([]projectFile, []mavenArgum
 		for _, value := range mavenArgument.FindAllString(file.content, -1) {
 			values = append(values, strings.Trim(value, `"'`))
 		}
-		arguments = append(arguments, mavenArguments{source: file.path, values: values})
+		arguments = append(arguments, mavenArguments{source: file.path, file: file, values: values})
 		for index, value := range values {
 			named := ""
 			switch {
@@ -229,7 +237,9 @@ func (p *project) mavenSettings(poms []projectFile) ([]projectFile, []mavenArgum
 		if !ok {
 			continue
 		}
-		if root, err := xmltree.Parse([]byte(file.content)); err == nil && root.Name != "settings" || err != nil && len(poms) == 0 {
+		root, err := xmltree.Parse([]byte(file.content))
+		foreign := err == nil && root.Name != "settings" || err != nil && len(poms) == 0
+		if foreign && !containsLiteralTokenSecret(file.content) {
 			continue
 		}
 		files = append(files, file)
@@ -241,19 +251,60 @@ func mavenServerChecks(file string, root *xmltree.Node) []Check {
 	var checks []Check
 	for _, server := range childrenOf(root.Child("servers"), "server") {
 		for _, key := range []string{"password", "passphrase"} {
-			value := childText(server, key)
-			if value == "" || (mavenReference.MatchString(value) && mavenReference.ReplaceAllString(value, "") == "") {
-				continue
-			}
-			setting := servertext.Line("servers." + childText(server, "id") + "." + key)
-			if containsLiteralTokenSecret(value) && !encryptedPassword.MatchString(value) {
-				checks = append(checks, literalTokenCheck(servertext.Line(file), setting))
-			} else {
-				checks = append(checks, committedCredentialCheck(servertext.Line(file), setting))
-			}
+			checks = append(checks, mavenSecretCheck(file, "servers."+childText(server, "id")+"."+key, childText(server, key))...)
 		}
+		// Maven sends configured headers with each request to the server, in
+		// httpHeaders or, with the wagon transport, in httpConfiguration.
+		server.Child("configuration").Walk(func(node *xmltree.Node) {
+			for _, header := range []string{"Authorization", "Proxy-Authorization"} {
+				if strings.EqualFold(childText(node, "name"), header) {
+					checks = append(checks, mavenSecretCheck(file, "servers."+childText(server, "id")+".httpHeaders."+header, childText(node, "value"))...)
+				}
+			}
+		})
 	}
 	return checks
+}
+
+// mavenSecretCheck reports a value that is not only a ${reference}, with or
+// without the scheme of an Authorization header in front of it.
+func mavenSecretCheck(file string, setting string, value string) []Check {
+	secret := value
+	if scheme, rest, found := strings.Cut(value, " "); found && (strings.EqualFold(scheme, "Bearer") || strings.EqualFold(scheme, "Basic")) {
+		secret = strings.TrimSpace(rest)
+		if decoded, err := base64.StdEncoding.DecodeString(secret); err == nil && containsLiteralTokenSecret(string(decoded)) {
+			return []Check{literalTokenCheck(servertext.Line(file), servertext.Line(setting))}
+		}
+	}
+	if mavenReference.ReplaceAllString(secret, "") == "" {
+		return nil
+	}
+	if containsLiteralTokenSecret(secret) && !encryptedPassword.MatchString(secret) {
+		return []Check{literalTokenCheck(servertext.Line(file), servertext.Line(setting))}
+	}
+	return []Check{committedCredentialCheck(servertext.Line(file), servertext.Line(setting))}
+}
+
+// mavenTokenChecks finds a Token anywhere else in the files, such as a POM
+// property, an argument, or a comment. A file already reported is left out.
+func (r *reading) mavenTokenChecks(files []projectFile) {
+	for _, file := range files {
+		at := servertext.Line(file.path)
+		if !containsLiteralTokenSecret(file.content) || slices.ContainsFunc(r.checks, func(item Check) bool {
+			return item.Code == "client_config_contains_literal_token" && item.Source == at
+		}) {
+			continue
+		}
+		setting := "the file"
+		if root, err := xmltree.Parse([]byte(file.content)); err == nil {
+			root.Walk(func(node *xmltree.Node) {
+				if containsLiteralTokenSecret(node.Text) {
+					setting = servertext.Line(node.Name)
+				}
+			})
+		}
+		r.add(literalTokenCheck(at, setting))
+	}
 }
 
 // mavenURL records one repository address and, when it names a Feed, checks

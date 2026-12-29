@@ -510,7 +510,10 @@ func probeFeed(ctx context.Context, prober Prober, feed FeedReport, token string
 	result = prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: ProtocolPyPI, Token: token})
 	if result.Outcome == ProbeFeedNotFound {
 		for _, protocol := range []ArtifactProtocol{ProtocolNuGet, ProtocolMaven} {
-			if other := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: protocol, Token: token}); other.Outcome != ProbeFeedNotFound && other.Outcome != ProbeTokenRejected {
+			other := prober.Probe(ctx, ProbeRequest{Feed: feed.Feed, Protocol: protocol, Token: token})
+			// HTTP 403 comes from a Feed of this protocol that knows the Token
+			// but does not let it read.
+			if other.Outcome != ProbeFeedNotFound && (other.Outcome != ProbeTokenRejected || other.StatusCode == http.StatusForbidden) {
 				return other, protocol
 			}
 		}

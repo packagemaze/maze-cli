@@ -1014,8 +1014,10 @@ It checks:
   its like, and Maven Central itself. Maven adds Central to every build and uses
   it when the Feed does not serve a package, unless a mirror covers it or the
   Feed's repository has the ID `central`;
-- secrets in `settings.xml`, build scripts, and `gradle.properties`. A reference
-  such as `${env.MAZE_TOKEN}` is correct and is not reported;
+- secrets in `settings.xml`, including an `Authorization` header under
+  `httpHeaders`, in build scripts, and in `gradle.properties`, and a Token
+  anywhere in a POM or in `.mvn`. A reference such as `${env.MAZE_TOKEN}` is
+  correct and is not reported;
 - switches that turn off the certificate check, and Gradle's
   `allowInsecureProtocol`, reported as `insecure_connection_allowed`. Maven 3.9
   ignores `maven.wagon.http.ssl.insecure` unless the wagon transport is on, and

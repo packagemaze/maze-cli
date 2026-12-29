@@ -3,6 +3,7 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -143,6 +144,44 @@ func TestEveryMavenSwitchThatWeakensTheCertificateCheckIsReported(t *testing.T) 
 				t.Errorf("%s in %s: summary = %q", test.arguments, name, report.Checks[0].Summary)
 			}
 		}
+	}
+}
+
+func TestSecretsInCommittedMavenFiles(t *testing.T) {
+	const reference = "Bearer ${env.MAZE_TOKEN}"
+	header := func(name string, value string) string {
+		return settingsWith(feedMirror("*") + "<servers><server><id>packagemaze</id><configuration><httpHeaders><property><name>" + name + "</name><value>" + value + "</value></property></httpHeaders></configuration></server></servers>")
+	}
+	wagon := settingsWith(feedMirror("*") + "<servers><server><id>nexus</id><configuration><httpConfiguration><all><headers><property><name>Authorization</name><value>Bearer hunter2</value></property></headers></all></httpConfiguration></configuration></server></servers>")
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("__token__:pm_abc123"))
+	good := header("Authorization", reference)
+	const inHeader = "settings.xml commits a literal PackageMaze Token Secret in servers.packagemaze.httpHeaders.Authorization."
+	runJVMFindings(t, []jvmFinding{
+		{"header from the environment", map[string]string{"settings.xml": good}, nil, nil, ""},
+		{"whole header from the environment", map[string]string{"settings.xml": header("Authorization", "${env.AUTHORIZATION}")}, nil, nil, ""},
+		{"another header", map[string]string{"settings.xml": header("X-Team", "build")}, nil, nil, ""},
+		{"Token in the header", map[string]string{"settings.xml": header("Authorization", "Bearer pm_abc123")}, nil, []string{literalToken}, inHeader},
+		{"Token in .mvn/settings.xml", map[string]string{".mvn/settings.xml": header("Authorization", "Bearer pm_abc123")}, nil, []string{literalToken}, ".mvn/" + inHeader},
+		{"Token in a Basic header", map[string]string{"settings.xml": header("Authorization", basic)}, nil, []string{literalToken}, inHeader},
+		{"Token in another header", map[string]string{"settings.xml": header("X-Token", "pm_abc123")}, nil, []string{literalToken}, "in value."},
+		{"another secret in the header", map[string]string{"settings.xml": header("authorization", "Bearer hunter2")}, nil, []string{credential}, "settings.xml commits a credential in servers.packagemaze.httpHeaders.Authorization."},
+		{"secret beside a reference", map[string]string{"settings.xml": header("Authorization", "Bearer hunter2${env.SUFFIX}")}, nil, []string{credential}, ""},
+		{"header of the older transport", map[string]string{"settings.xml": wagon}, nil, []string{credential}, "servers.nexus.httpHeaders.Authorization"},
+		{"Token in a settings comment", map[string]string{"settings.xml": good + "<!-- Bearer pm_abc123 -->"}, nil, []string{literalToken}, "settings.xml commits a literal PackageMaze Token Secret in the file."},
+		{"Token in a POM property", map[string]string{"settings.xml": good, "pom.xml": pomWith("<properties><feed.token>pm_abc123</feed.token></properties>")}, nil, []string{literalToken}, "pom.xml commits a literal PackageMaze Token Secret in feed.token."},
+		{"Token in a module's POM", map[string]string{"settings.xml": good, "pom.xml": pomWith("<modules><module>lib</module></modules>"), "lib/pom.xml": pomWith("<properties><t>pm_abc123</t></properties>")}, nil, []string{literalToken}, "lib/pom.xml commits"},
+		{"Token in a POM that is not valid XML", map[string]string{"settings.xml": good, "pom.xml": "<project><t>pm_abc123</t>"}, nil, []string{literalToken}, "pom.xml commits"},
+		{"Token in maven.config", map[string]string{"settings.xml": good, ".mvn/maven.config": "-Dtoken=pm_abc123"}, nil, []string{literalToken}, ".mvn/maven.config commits a literal PackageMaze Token Secret in the file."},
+		{"Token in jvm.config", map[string]string{"settings.xml": good, ".mvn/jvm.config": "-Dtoken=pm_abc123"}, nil, []string{literalToken}, ".mvn/jvm.config commits"},
+		{"Token in the environment's arguments", map[string]string{"settings.xml": good}, map[string]string{"MAVEN_ARGS": "-Dtoken=pm_abc123"}, nil, ""},
+	})
+}
+
+func TestTokenInACommittedMavenFileIsReportedWithoutAFeed(t *testing.T) {
+	report := offlineReport(t, map[string]string{"pom.xml": pomWith("<properties><t>pm_abc123</t></properties>")}, nil)
+	requireCode(t, report, "client_config_contains_literal_token", StatusFail)
+	if report.Status != StatusFail {
+		t.Fatalf("status = %s", report.Status)
 	}
 }
 

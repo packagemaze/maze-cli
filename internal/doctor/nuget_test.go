@@ -205,6 +205,8 @@ func TestExplicitFeedAsksOnlyTheRequestsItNeeds(t *testing.T) {
 		{"good Token on a PyPI Feed", map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing}, []ArtifactProtocol{ProtocolNpm, ProtocolPyPI}, "read_token_ready", StatusPass},
 		{"good Token on a Hex Feed", map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: refused}, []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolHex}, "read_token_ready", StatusPass},
 		{"good Token on a Maven Feed", map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: missing, ProtocolNuGet: missing}, []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolNuGet, ProtocolMaven}, "read_token_ready", StatusPass},
+		{"Token that can only publish to a Maven Feed", map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: missing, ProtocolNuGet: missing, ProtocolMaven: {Outcome: ProbeTokenRejected, StatusCode: 403}, ProtocolHex: refused}, []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolNuGet, ProtocolMaven}, "read_token_rejected", StatusFail},
+		{"Token a Hex Feed refuses", map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: refused, ProtocolHex: refused}, []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolHex}, "read_token_rejected", StatusFail},
 		{"refused Token", map[ArtifactProtocol]ProbeResult{ProtocolNpm: refused}, []ArtifactProtocol{ProtocolNpm}, "read_token_rejected", StatusFail},
 		{"no such protocol", map[ArtifactProtocol]ProbeResult{ProtocolNpm: missing, ProtocolPyPI: missing, ProtocolNuGet: missing, ProtocolMaven: missing, ProtocolHex: refused}, []ArtifactProtocol{ProtocolNpm, ProtocolPyPI, ProtocolNuGet, ProtocolMaven, ProtocolHex}, "feed_not_found", StatusFail},
 	} {
