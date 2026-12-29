@@ -308,6 +308,7 @@ maze auth exec \
   --purpose install -- make install
 maze auth exec --feed <organization>/<hex-feed> --purpose install -- mix deps.get
 maze auth exec --feed <organization>/<nuget-feed> --purpose install -- dotnet restore
+maze auth exec --feed <organization>/<maven-feed> --purpose install -- mvn verify
 ```
 
 For npm Feeds it writes a private npm user config, in a new directory only
@@ -513,20 +514,107 @@ command starts keep its environment, with the Token, in memory after `maze` has
 ended. On a machine that you share or reuse, stop that with `dotnet restore
 --disable-build-servers`, which `dotnet build` accepts too.
 
-The command sees the Token as `MAZE_TOKEN` too. The Token is never printed,
-never put in an argument, and never written to a file: the npm user config
-references `${MAZE_TOKEN}`, and the `NuGet.Config` references `%MAZE_TOKEN%`.
+For a Maven Feed it configures Maven 3.9 or later and Gradle:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose install -- mvn verify
+maze auth exec --feed <organization>/<feed> --purpose install -- ./gradlew build
+```
+
+| Variable | Value |
+| --- | --- |
+| `MAVEN_ARGS` | `-s` with a private `settings.xml`, options that keep Maven's certificate check on, then your own `MAVEN_ARGS` |
+| `MAZE_GRADLE_INIT_SCRIPT` | a private Gradle init script |
+
+In Maven, the Feed is the mirror of every repository, so `pom.xml` needs no
+change. The private `settings.xml` refers to `${env.MAZE_TOKEN}`. It takes the
+place of `~/.m2/settings.xml`, of the `conf/settings.xml` of the Maven
+installation, of `.mvn/settings.xml`, and of files named with `-s` or `-gs`:
+their mirrors, servers, and profiles do not apply. `maze` refuses a command, and
+a `MAVEN_ARGS`, with Maven 4's `-is` (`--install-settings`) or `-ps`
+(`--project-settings`), because packages could then come from another server. It
+does not see these options in a project's `.mvn/maven.config`, where Maven 4
+follows `-ps` (`--project-settings`): remove it there.
+
+`<proxies>` in any `settings.xml` do not apply either. Name a proxy to Java
+instead. Maven 3.9 reads it with the third option here, Maven 4
+with the fourth:
+
+```sh
+export MAVEN_OPTS="-Dhttps.proxyHost=<host> -Dhttps.proxyPort=<port> -Daether.connector.http.useSystemProperties=true -Daether.transport.apache.useSystemProperties=true"
+```
+
+Publishing takes two Tokens, because `mvn deploy` and `gradle publish` also
+download plugins and dependencies, and a publish Token cannot download. Put the
+publish Token in `MAZE_PUBLISH_TOKEN` and run the command with an install Token:
+
+```sh
+MAZE_PUBLISH_TOKEN="$(maze auth exchange-oidc --feed <organization>/<feed> --purpose publish)"
+export MAZE_PUBLISH_TOKEN
+maze auth exec --feed <organization>/<feed> --purpose install -- \
+  mvn deploy -DaltDeploymentRepository=packagemaze-publish::https://pkg.packagemaze.com/<organization>/<feed>
+```
+
+The private `settings.xml` gives `MAZE_PUBLISH_TOKEN` to the repository ID
+`packagemaze-publish`, which you can also use in `distributionManagement`. A
+repository with an ID of your own gets no credential. Each exchange needs a
+fresh identity token.
+
+`maze` refuses a command, and a `MAVEN_ARGS`, that turns off Maven's certificate
+check, such as `-Dmaven.wagon.http.ssl.insecure=true`. In Maven 4 the check can
+still be turned off by choosing the `wagon` transport on the command line and
+setting that option in `MAVEN_OPTS` or `.mvn/jvm.config`. Maven before 3.9 does not
+read `MAVEN_ARGS` and would use Maven Central. `maze` refuses to run it when it
+can tell the version of the `mvn` or `mvnw` it is given; when another program
+starts Maven, check the version yourself. `mvnw` downloads Maven itself from the
+address in `maven-wrapper.properties`, not from the Feed. Maven takes packages
+that are already in `~/.m2/repository` from there.
+
+Gradle has no variable that loads an init script. When the command is `gradle`
+or `gradlew`, `maze` adds `--init-script` with the private script to it. When
+another program starts Gradle, add it there; otherwise Gradle uses the project's
+own repositories. `maze` reminds you when the directory has a Gradle build:
+
+```sh
+gradle --init-script "$MAZE_GRADLE_INIT_SCRIPT" build
+```
+
+The script sends every Maven repository that a build, its plugins, and its
+settings name to the Feed, `gradlePluginPortal()` included. It leaves alone:
+
+- `mavenLocal()` and other repositories on your disk.
+- Ivy repositories, such as the one a Node.js plugin downloads Node from. Gradle
+  asks them directly, without the Token, and the script names each host.
+- Publishing repositories. To publish to the Feed, name it in the build with
+  `credentials { username = "__token__"; password = System.getenv("MAZE_PUBLISH_TOKEN") }`
+  and run `gradle publish` with the two Tokens, as for Maven above.
+
+A repository that signs in with an HTTP header stops the build. `gradlew`
+downloads Gradle itself from the address in `gradle-wrapper.properties`. The
+Gradle daemon keeps its environment, with the Token, in memory after `maze` has
+ended; on a machine that you share or reuse, pass `--no-daemon`.
+
+sbt and Coursier read from the Feed too, through variables that `maze` sets.
+
+A command takes one
+Maven Feed; it can be combined with Feeds of other Artifact Protocols.
+
+The command sees the Token as `MAZE_TOKEN` too. The Token is never printed
+and never put in an argument. Only private credentials files, written for a
+Maven Feed, hold it: the npm user config references `${MAZE_TOKEN}`, and the
+`NuGet.Config` references `%MAZE_TOKEN%`.
 `maze auth exec` never sets `cafile` or `cert` and never changes your own
 configuration files. `--verbose` names the Feeds and the variables set or
 removed, never a value.
 
 `maze` exits with the command's exit status. It removes the directory when the
-command ends, fails, or stops on a signal: `SIGINT`, `SIGTERM`, and `SIGHUP`
-are passed to the command, and a command a signal stopped exits with 128 plus
-the signal number. A `SIGKILL` leaves the directory behind, without a Token in
-it. A Feed of any other Artifact Protocol, a `--format`, or a missing command
-fails before anything runs. Bun, Poetry, PDM, and PyPI publishing tools are
-not configured.
+command ends, fails, or stops on a signal: `SIGINT`, `SIGTERM`, and `SIGHUP` are
+passed to the command, and a command a signal stopped exits with 128 plus the
+signal number. A `SIGKILL` leaves the directory behind, named `maze-exec-` and a
+number, in the system's temporary directory. For a Maven Feed it then still
+holds the Token, in files that only you can read: delete it. A Feed of any other
+Artifact Protocol, a `--format`, or a missing command fails before anything
+runs. Bun, Poetry, PDM, and PyPI publishing tools are not configured.
 
 ## Docker BuildKit Secret Bundle
 
@@ -583,6 +671,21 @@ sets for one NuGet Feed, so the same commands need the file named:
 `dotnet tool restore --configfile "$RestoreConfigFile"`. The restored packages
 stay in the image's global packages folder. The `NuGet.Config` is removed when
 the step ends and never holds the Token.
+
+For a Maven Feed the secret ID is `packagemaze_maven`, or starts with it:
+
+```dockerfile
+RUN --mount=type=secret,id=packagemaze_maven \
+    . /run/secrets/packagemaze_maven && mvn package
+```
+
+The Maven bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
+sets for a Maven Feed. Give Gradle its init script yourself:
+`gradle --no-daemon --init-script "$MAZE_GRADLE_INIT_SCRIPT" build`. The image needs Maven 3.9 or later. The bundle stops the
+step when the image's `MAVEN_ARGS` turns off Maven's certificate check or names
+other settings; it cannot see the options of the commands after it. Its Token
+only downloads: to publish inside a build, set `MAZE_PUBLISH_TOKEN` from a
+second build secret.
 
 The bundle configures temporary package-client settings scoped to the Feed URL
 and removes the temporary directory automatically when the `RUN` shell exits.

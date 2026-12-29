@@ -310,9 +310,9 @@ func TestAuthExecCleansUpAfterASignal(t *testing.T) {
 }
 
 func TestAuthExecRefusesWhatItCannotConfigureBeforeRunningAnything(t *testing.T) {
-	h := newExecHarness(t, strings.Replace(execOneFeedResponse, `"artifact_protocol":"npm"`, `"artifact_protocol":"maven"`, 1))
-	_, _, err := h.execute("--feed", "acme/npm", "--purpose", "install", "--", "mvn", "install")
-	if err == nil || !strings.Contains(err.Error(), `Artifact Protocol "maven"`) || h.child != nil {
+	h := newExecHarness(t, strings.Replace(execOneFeedResponse, `"artifact_protocol":"npm"`, `"artifact_protocol":"cargo"`, 1))
+	_, _, err := h.execute("--feed", "acme/npm", "--purpose", "install", "--", "cargo", "build")
+	if err == nil || !strings.Contains(err.Error(), `Artifact Protocol "cargo"`) || h.child != nil {
 		t.Fatalf("err = %v, ran = %v", err, h.child != nil)
 	}
 	h.assertWorkspaceRemoved()

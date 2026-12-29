@@ -106,6 +106,12 @@ type Contribution struct {
 	// Clear names inherited variables to remove because they would override
 	// or widen what Set configures.
 	Clear []string
+	// Arguments go between the command's name and its own arguments, for a
+	// client that no variable configures. They never hold the Token.
+	Arguments []string
+	// Notices tell the person what the configuration does not cover, one line
+	// each.
+	Notices []string
 }
 
 // Files writes private files that live only as long as the command. A name may
@@ -147,6 +153,8 @@ func Configure(feeds []Feed, token string, registry Registry, files Files) (Cont
 		}
 		combined.Set = append(combined.Set, part.Set...)
 		combined.Clear = append(combined.Clear, part.Clear...)
+		combined.Arguments = append(combined.Arguments, part.Arguments...)
+		combined.Notices = append(combined.Notices, part.Notices...)
 	}
 	return combined, distinctNames(combined)
 }
