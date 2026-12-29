@@ -82,6 +82,7 @@ func TestContributorRefusesBeforeItWritesAnything(t *testing.T) {
 		"MAVEN_ARGS sets":          {one, invocation(insecure, "", "mvn")},
 		"the command has -ps":      {one, invocation("", "", "mvn", "-ps", "corp.xml")},
 		"MAVEN_ARGS has -is":       {one, invocation("-T 4 -is corp.xml", "", "mvn")},
+		"MAVEN_ARGS has -ps":       {one, invocation("-Dfoo=a&b -ps corp.xml", "", "mvn")},
 		"Maven 3.8.7 does not":     {one, invocation("", "3.8.7", filepath.Join("opt", "mvn"), "verify")},
 	} {
 		files := recordedFiles{}

@@ -132,11 +132,13 @@ func TestRefuseOtherSettings(t *testing.T) {
 		{"mvn", "-Dmaven.project.settings=corp.xml"},
 		{"mvn", "-D", "maven.project.settings=corp.xml"},
 		{"mvn", "--define", "maven.project.settings=corp.xml"},
+		{"mvn", "-Dfoo=a&b", "-ps", "corp.xml"},
+		{"mvn", "-Dfoo=a;b|c\nd", "--project-settings=corp.xml"},
 		{"./mvnw", "-ps", "corp.xml"},
 		{`C:\maven\bin\mvn.cmd`, "-ps", "corp.xml"},
 		{"sh", "-c", `cd app && /opt/maven/bin/mvn "-ps" corp.xml verify`},
 	} {
-		if err := RefuseOtherSettings("the command", arguments...); err == nil || !strings.Contains(err.Error(), "another server") {
+		if err := RefuseOtherSettings(arguments...); err == nil || !strings.Contains(err.Error(), "another server") {
 			t.Errorf("%q: err = %v", arguments, err)
 		}
 	}
@@ -145,11 +147,25 @@ func TestRefuseOtherSettings(t *testing.T) {
 		{"mvn", "verify", "-pl", "app", "--projects", "app", "-P", "ps", "install"},
 		{"mvn", "-s", "mine.xml", "-gs", "corp.xml"},
 		{"mvn", "-Dinstall-settings=x"},
+		{"mvn", "-Dmessage=use -ps here"},
 		{"sh", "-c", "mvn verify && other -ps x"},
 		{"docker", "ps", "-ps"},
 	} {
-		if err := RefuseOtherSettings("the command", arguments...); err != nil {
+		if err := RefuseOtherSettings(arguments...); err != nil {
 			t.Errorf("%q: err = %v", arguments, err)
+		}
+	}
+}
+
+func TestRefuseOtherSettingsInArgs(t *testing.T) {
+	for _, value := range []string{"-ps corp.xml", "-T 4\t-is\tcorp.xml", "-Dfoo=a&b -ps corp.xml", "-Dfoo=a;b|c\n--install-settings=corp.xml", "-D maven.project.settings=corp.xml", `"-ps" corp.xml`} {
+		if err := RefuseOtherSettingsInArgs(value); err == nil || !strings.Contains(err.Error(), "MAVEN_ARGS has") {
+			t.Errorf("%q: err = %v", value, err)
+		}
+	}
+	for _, value := range []string{"", "-T 4", "-Dfoo=a&b -P ps", "-gs corp.xml"} {
+		if err := RefuseOtherSettingsInArgs(value); err != nil {
+			t.Errorf("%q: err = %v", value, err)
 		}
 	}
 }

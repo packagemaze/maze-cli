@@ -100,6 +100,13 @@ func TestScriptStopsWhenTheImagesMavenArgsBypassTheFeed(t *testing.T) {
 	for mavenArgs, want := range map[string]string{
 		"-Daether.connector.https.securityMode=insecure": "certificate",
 		"-ps corp.xml":                      "other settings",
+		"-ps=corp.xml":                      "other settings",
+		"-T 4 -is=corp.xml":                 "other settings",
+		"corp.xml -ps":                      "other settings",
+		"-T 4\t-ps\tcorp.xml":               "other settings",
+		"-T 4\n-is\ncorp.xml":               "other settings",
+		"-Dfoo=a&b -ps corp.xml":            "other settings",
+		"--inst=corp.xml":                   "other settings",
 		"-T 4 --install-settings=corp.xml":  "other settings",
 		"-Dmaven.project.settings=corp.xml": "other settings",
 	} {

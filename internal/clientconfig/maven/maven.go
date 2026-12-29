@@ -46,8 +46,8 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 		if err := errors.Join(
 			mavenrepo.RefuseInsecure("the command", invocation.Command...),
 			mavenrepo.RefuseInsecure(mavenrepo.MavenArgsEnv, inherited),
-			mavenrepo.RefuseOtherSettings("the command", invocation.Command...),
-			mavenrepo.RefuseOtherSettings(mavenrepo.MavenArgsEnv, "mvn", inherited),
+			mavenrepo.RefuseOtherSettings(invocation.Command...),
+			mavenrepo.RefuseOtherSettingsInArgs(inherited),
 			checkVersion(invocation),
 		); err != nil {
 			return clientconfig.Contribution{}, err
