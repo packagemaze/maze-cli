@@ -307,6 +307,7 @@ maze auth exec \
   --feed <organization>/<npm-feed> --feed <organization>/<pypi-feed> \
   --purpose install -- make install
 maze auth exec --feed <organization>/<hex-feed> --purpose install -- mix deps.get
+maze auth exec --feed <organization>/<nuget-feed> --purpose install -- dotnet restore
 ```
 
 For npm Feeds it writes a private npm user config, in a new directory only
@@ -408,15 +409,116 @@ maze auth exec --feed <organization>/<feed> --purpose install -- \
 ```
 
 A command takes one Hex Feed, because Rebar3 applies these variables to every
-repository; it can be combined with npm and PyPI Feeds. Hex may print `Failed
-to check for new Hex version`: it asks the repository for its own updates
-without a Token. The install is not affected.
+repository; it can be combined with Feeds of other Artifact Protocols. Hex may
+print `Failed to check for new Hex version`: it asks the repository for its own
+updates without a Token. The install is not affected.
+
+For NuGet Feeds it writes a private `NuGet.Config` and points the
+`RestoreConfigFile` variable at it. MSBuild reads that variable, so `dotnet
+restore`, `dotnet build`, `dotnet add package`, and `msbuild -t:Restore` use
+the file for every project of a solution:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose install -- dotnet restore
+```
+
+The package source is `https://pkg.packagemaze.com/<organization>/<feed>/v3/index.json`
+and has the name `packagemaze`. Further NuGet Feeds become `packagemaze_2`,
+`packagemaze_3`, and so on; a package that several of them have can come from
+any of them. The variables it sets are:
+
+| Variable | Value |
+| --- | --- |
+| `RestoreConfigFile` | the private `NuGet.Config`, which refers to `%MAZE_TOKEN%` |
+| `NuGetPackageSourceCredentials_packagemaze` | the Token, for the source of that name |
+
+The Feeds are the only package sources of these restores. NuGet reads neither
+the project's `NuGet.Config` nor your own, so other settings in them, such as a
+proxy, do not apply. A source added with `--source`, `RestoreSources`, or
+`RestoreAdditionalProjectSources` serves no package, and the restore fails if
+it needs one from there. Inherited `RestoreSources` and
+`RestoreAdditionalProjectSources` variables are removed, because they would
+change the sources. Three things are not
+covered:
+
+- `--configfile`, or `RestoreConfigFile` set in a project file or in
+  `Directory.Build.props`, takes the place of the private file.
+- NuGet uses a package that is already in your global packages folder
+  (`~/.nuget/packages`) without asking the Feed. `maze` does not move that
+  folder, so `dotnet build --no-restore` works after the command. Start with an
+  empty folder, for example by setting `NUGET_PACKAGES`, when every package has
+  to come from the Feed.
+- Commands that do not restore through MSBuild ignore `RestoreConfigFile`.
+
+Give those commands the file yourself, in a shell that `maze` starts:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose install -- \
+  sh -c 'dotnet tool restore --configfile "$RestoreConfigFile"'
+```
+
+| Command | How it finds the Feed |
+| --- | --- |
+| `dotnet tool restore`, `dotnet tool install` | `--configfile "$RestoreConfigFile"` |
+| `dotnet list package --outdated` | `--config "$RestoreConfigFile"` |
+| `dotnet nuget push` | `--source packagemaze --configfile "$RestoreConfigFile"` in the .NET 10 SDK; the .NET 8 SDK has no `--configfile` |
+| `nuget.exe` | `-ConfigFile "$RestoreConfigFile"` |
+| `dotnet new install`, and `dotnet nuget push` in the .NET 8 SDK | a `NuGet.Config` in the project, as below |
+| Paket | `source <Feed URL>/v3/index.json username: "__token__" password: "%MAZE_TOKEN%" authtype: "basic"` in `paket.dependencies` |
+
+A `NuGet.Config` in the project can name the Feed without a credential. Call
+the source `packagemaze`, and the variable signs these commands in:
+
+```xml
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="packagemaze" value="https://pkg.packagemaze.com/<organization>/<feed>/v3/index.json" />
+  </packageSources>
+</configuration>
+```
+
+NuGet matches that credential by the source's name, not by its URL. Give the
+name `packagemaze` only to the Feed: a source of that name with another address
+would get the Token.
+
+A push to the Feed signs in with the source's credential and needs no API key.
+NuGet warns that no API key was provided, and sends the package twice, because
+it waits to be asked for the credential. An inherited `NUGET_API_KEY` is
+removed: from NuGet 7.6 a push sends it to whichever server it names, and a key
+for another registry would be refused by the Feed. To push to another registry
+in the same command, pass its key with `--api-key`.
+
+To send a large package once instead of twice, give the Token to that one push
+as its API key:
+
+```sh
+maze auth exec --feed <organization>/<feed> --purpose publish -- \
+  sh -c 'NUGET_API_KEY="$MAZE_TOKEN" dotnet nuget push <package>.nupkg --source packagemaze --configfile "$RestoreConfigFile"'
+```
+
+The .NET 10 SDK and `nuget.exe` 7.6 or later read that variable; the .NET 8 SDK
+ignores it and sends the package twice.
+
+In CI, pass `--non-interactive` to `dotnet nuget delete`, or `-NonInteractive`
+to `nuget.exe delete`. Without it they ask for confirmation, and with no input
+the .NET 10 SDK cancels the delete and still exits with 0. `dotnet nuget push`
+asks for nothing and has no such option.
+
+`maze` accepts only an `https` Feed URL and never sets
+`allowInsecureConnections`, so NuGet checks the server's certificate.
+
+`dotnet` can leave build processes running for the next build. Those that the
+command starts keep its environment, with the Token, in memory after `maze` has
+ended. On a machine that you share or reuse, stop that with `dotnet restore
+--disable-build-servers`, which `dotnet build` accepts too.
 
 The command sees the Token as `MAZE_TOKEN` too. The Token is never printed,
 never put in an argument, and never written to a file: the npm user config
-references `${MAZE_TOKEN}`. `maze auth exec` never sets `cafile` or `cert` and
-never changes your own configuration files. `--verbose` names the Feeds and
-the variables set or removed, never a value.
+references `${MAZE_TOKEN}`, and the `NuGet.Config` references `%MAZE_TOKEN%`.
+`maze auth exec` never sets `cafile` or `cert` and never changes your own
+configuration files. `--verbose` names the Feeds and the variables set or
+removed, never a value.
 
 `maze` exits with the command's exit status. It removes the directory when the
 command ends, fails, or stops on a signal: `SIGINT`, `SIGTERM`, and `SIGHUP`
@@ -468,6 +570,19 @@ made. Each `RUN` step that sources it starts with an empty package cache, so
 fetch and compile dependencies in one step when `rebar3` has to download
 plugins. Source the bundle in the step's own shell and do not replace that
 shell with `exec`, which would skip the cleanup.
+
+For a NuGet Feed the secret ID is `packagemaze_nuget`, or starts with it:
+
+```dockerfile
+RUN --mount=type=secret,id=packagemaze_nuget \
+    . /run/secrets/packagemaze_nuget && dotnet restore
+```
+
+The NuGet bundle sets what [`maze auth exec`](#run-a-command-with-feed-access)
+sets for one NuGet Feed, so the same commands need the file named:
+`dotnet tool restore --configfile "$RestoreConfigFile"`. The restored packages
+stay in the image's global packages folder. The `NuGet.Config` is removed when
+the step ends and never holds the Token.
 
 The bundle configures temporary package-client settings scoped to the Feed URL
 and removes the temporary directory automatically when the `RUN` shell exits.

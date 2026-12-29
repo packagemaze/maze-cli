@@ -15,6 +15,7 @@ import (
 	"github.com/packagemaze/maze-cli/internal/dockerbundle"
 	dockerbundlehex "github.com/packagemaze/maze-cli/internal/dockerbundle/hex"
 	dockerbundlenpm "github.com/packagemaze/maze-cli/internal/dockerbundle/npm"
+	dockerbundlenuget "github.com/packagemaze/maze-cli/internal/dockerbundle/nuget"
 	dockerbundlepypi "github.com/packagemaze/maze-cli/internal/dockerbundle/pypi"
 	"github.com/packagemaze/maze-cli/internal/hexrepo"
 )
@@ -23,9 +24,10 @@ import (
 // secret bundle renderers for each supported Artifact Protocol.
 func dockerBundleRenderers(hexPublicKey hexrepo.PublicKeySource) dockerbundle.Registry {
 	return dockerbundle.Registry{
-		"hex":  dockerbundlehex.Renderer(hexPublicKey),
-		"npm":  dockerbundlenpm.Render,
-		"pypi": dockerbundlepypi.Render,
+		"hex":   dockerbundlehex.Renderer(hexPublicKey),
+		"npm":   dockerbundlenpm.Render,
+		"nuget": dockerbundlenuget.Render,
+		"pypi":  dockerbundlepypi.Render,
 	}
 }
 
@@ -56,6 +58,7 @@ func newAuthDockerBundleCommand(deps auth.Dependencies, bundleDeps dockerBundleD
 		Example: "  maze auth docker-bundle --feed your-org/npm\n" +
 			"  maze auth docker-bundle --feed your-org/pypi --secret-id packagemaze_pypi_app --format shell\n" +
 			"  maze auth docker-bundle --feed your-org/hex\n" +
+			"  maze auth docker-bundle --feed your-org/nuget\n" +
 			"  your-platform-token-command | maze auth docker-bundle --identity-token-stdin --feed your-org/npm",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
