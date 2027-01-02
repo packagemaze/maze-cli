@@ -132,21 +132,12 @@ func (c *Cache) ReadPublicKey(feedURL *url.URL) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	file, err := os.Open(path)
+	body, info, err := readFileAtomic(path, maxPublicKeyBytes)
 	if err != nil {
-		return "", false
-	}
-	defer func() { _ = file.Close() }()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPublicKeyBytes {
 		return "", false
 	}
 	age := c.now().Sub(info.ModTime())
 	if age < 0 || age >= c.ttl() {
-		return "", false
-	}
-	body, err := io.ReadAll(io.LimitReader(file, maxPublicKeyBytes+1))
-	if err != nil || len(body) > maxPublicKeyBytes {
 		return "", false
 	}
 	key, err := canonicalPublicKey(body)
@@ -257,22 +248,26 @@ func (c *Cache) ttl() time.Duration {
 }
 
 func ensurePrivateDir(dir string) error {
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		if runtime.GOOS == "windows" || info.Mode().Perm() == 0o700 {
+			return nil
+		}
+		return os.Chmod(dir, 0o700)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
 	}
 	return os.Chmod(dir, 0o700)
 }
 
 func writeAtomicFileIfChanged(path string, content []byte, perm fs.FileMode) error {
-	if file, err := os.Open(path); err == nil {
-		info, statErr := file.Stat()
-		existing, readErr := io.ReadAll(io.LimitReader(file, int64(len(content))+1))
-		_ = file.Close()
-		if statErr == nil && readErr == nil && info.Mode().IsRegular() &&
-			bytes.Equal(existing, content) &&
-			(runtime.GOOS == "windows" || info.Mode().Perm() == perm) {
-			return nil
-		}
+	existing, info, err := readFileAtomic(path, int64(len(content)))
+	if err == nil && bytes.Equal(existing, content) &&
+		(runtime.GOOS == "windows" || info.Mode().Perm() == perm) {
+		return nil
 	}
 	return writeAtomicFile(path, content, perm, time.Time{})
 }
@@ -317,12 +312,56 @@ func writeAtomicFile(path string, content []byte, perm fs.FileMode, modTime time
 	return nil
 }
 
+// openForReadAtomic opens path for reading, retrying briefly on Windows where
+// a concurrent atomic rename can transiently return a sharing violation.
+func openForReadAtomic(path string) (*os.File, error) {
+	file, err := os.Open(path)
+	if err == nil || runtime.GOOS != "windows" || errors.Is(err, os.ErrNotExist) {
+		return file, err
+	}
+	for attempt := 0; attempt < 25; attempt++ {
+		time.Sleep(5 * time.Millisecond)
+		file, err = os.Open(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return file, err
+		}
+	}
+	return nil, err
+}
+
+func readFileAtomic(path string, maxBytes int64) ([]byte, fs.FileInfo, error) {
+	file, err := openForReadAtomic(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() || (maxBytes > 0 && info.Size() > maxBytes) {
+		return nil, info, errors.New("unexpected cache file")
+	}
+	var reader io.Reader = file
+	if maxBytes > 0 {
+		reader = io.LimitReader(file, maxBytes+1)
+	}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, info, err
+	}
+	if maxBytes > 0 && int64(len(body)) > maxBytes {
+		return nil, info, errors.New("cache file too large")
+	}
+	return body, info, nil
+}
+
 func renameAtomic(src string, dst string) error {
 	err := os.Rename(src, dst)
 	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
-	for attempt := 0; attempt < 10; attempt++ {
+	for attempt := 0; attempt < 25; attempt++ {
 		time.Sleep(5 * time.Millisecond)
 		if err = os.Rename(src, dst); err == nil {
 			return nil

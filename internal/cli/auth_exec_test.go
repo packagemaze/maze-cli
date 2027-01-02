@@ -63,6 +63,8 @@ type execHarness struct {
 	onRun func(attempt int, spec subprocess.Spec, env map[string]string) int
 	// inherited adds to the environment maze itself runs in.
 	inherited []string
+	// cmdStderr is the exact io.Writer configured as cobra's stderr for the run.
+	cmdStderr io.Writer
 }
 
 // feedOrigin in a response stands for the test server's own origin.
@@ -172,6 +174,7 @@ func (h *execHarness) executeAgainst(server *httptest.Server, args ...string) (s
 	authCommand.AddCommand(newAuthExecCommand(deps, h.dependencies()))
 	root.AddCommand(authCommand)
 	var stdout, stderr bytes.Buffer
+	h.cmdStderr = &stderr
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
 	root.SetArgs(append([]string{"auth", "exec", "--api-url", server.URL, "--allow-insecure-localhost"}, args...))

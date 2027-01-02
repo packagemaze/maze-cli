@@ -352,10 +352,11 @@ It first obtains the Feed's RSA public key from `<Feed URL>/public_key` with
 the Token (following no redirect, and stopping if the answer is not an RSA
 public key), caching it per Feed under your user cache directory
 (`packagemaze/hex/<feed-hash>/public_key.pem`) for up to 24 hours. If a command
-fails after using a cached key and the Feed's key has changed, `maze` refreshes
-the cached key and retries the command once. Both clients check the registry
-files of `hexpm` against that key in place of Hex.pm's keys. The variables it
-sets are:
+exits non-zero after using a cached key and the Feed's key has changed, `maze`
+refreshes the cached key and clears stale Hex/Rebar3 registry indexes so a
+re-run uses the new key (without re-running the command itself). Both clients
+check the registry files of `hexpm` against that key in place of Hex.pm's keys.
+The variables it sets are:
 
 | Variable | Value |
 | --- | --- |
@@ -365,7 +366,7 @@ sets are:
 | `HEX_API_KEY` | the Token, for the API |
 | `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN` | `0`, which keeps the registry checks on |
 | `HEX_UNSAFE_HTTPS` | `0`, which keeps Mix's check of the server's certificate on |
-| `HEX_HOME` | a private per-Feed directory under the user cache directory whose `hex.config` holds the public key (never the Token) |
+| `HEX_HOME` | a private per-Feed directory under the user cache directory whose `hex.config` holds only the public key (restored clean on exit so no secret persists) |
 | `REBAR_GLOBAL_CONFIG_DIR` | an ephemeral private directory whose `.config/rebar3/hex.config` holds the public key (removed on exit) |
 | `REBAR_CACHE_DIR` | a private per-Feed cache directory under the user cache directory |
 

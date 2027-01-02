@@ -218,7 +218,7 @@ func TestCacheConcurrentWritesNeverCorruptFiles(t *testing.T) {
 					errCount.Add(1)
 					return
 				}
-				raw, err := os.ReadFile(filepath.Join(hexHome, HexConfigFile))
+				raw, _, err := readFileAtomic(filepath.Join(hexHome, HexConfigFile), 64<<10)
 				if err != nil || (string(raw) != cfgA && string(raw) != cfgB) {
 					t.Errorf("hex.config corrupt: err=%v got=%q", err, string(raw))
 					errCount.Add(1)
@@ -247,5 +247,53 @@ func TestCacheConcurrentWritesNeverCorruptFiles(t *testing.T) {
 				t.Errorf("leftover temp file in %s: %s", dir, entry.Name())
 			}
 		}
+	}
+}
+
+func TestEnsureHexHomeSkipsUnchangedWritesAndScrubsModifiedConfig(t *testing.T) {
+	root := t.TempDir()
+	cache := &Cache{
+		BaseDir: func() (string, error) { return root, nil },
+	}
+	feedURL := mustURL(t, "https://pkg.packagemaze.com/acme/hex")
+	key := publicKeyPEM(t, rsaKey(t, 2048))
+	cleanCfg := HexConfig(feedURL, key)
+
+	hexHome, err := cache.EnsureHexHome(feedURL, cleanCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(hexHome, HexConfigFile)
+	backdated := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(cfgPath, backdated, backdated); err != nil {
+		t.Fatal(err)
+	}
+
+	// Calling EnsureHexHome again with identical config must not rewrite/rename hex.config.
+	if _, err := cache.EnsureHexHome(feedURL, cleanCfg); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(backdated) {
+		t.Fatalf("unchanged hex.config was unexpectedly rewritten: modTime=%v, want %v", info.ModTime(), backdated)
+	}
+
+	// If something wrote a secret into hex.config, EnsureHexHome atomically restores the clean config.
+	const canary = "canary_oauth_secret_xyz"
+	if err := os.WriteFile(cfgPath, []byte(cleanCfg+"{'$oauth_token',#{access_token => <<\""+canary+"\">>}}.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.EnsureHexHome(feedURL, cleanCfg); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restored) != cleanCfg || strings.Contains(string(restored), canary) {
+		t.Fatalf("hex.config was not restored clean: %q", string(restored))
 	}
 }
