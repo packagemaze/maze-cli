@@ -56,7 +56,10 @@ func TestContributorConfiguresMavenAndCoursier(t *testing.T) {
 			t.Errorf("%s holds the Token", v.Name)
 		}
 	}
-	if args := set["MAVEN_ARGS"]; !strings.HasPrefix(args, "-s "+filepath.Join("private", "maven", "settings.xml")+" -gs "+filepath.Join("private", "maven", "empty-settings.xml")+" ") || !strings.HasSuffix(args, " -T 4 -s mine.xml") {
+	if args := set["MAVEN_ARGS"]; !strings.HasPrefix(args, "-s "+filepath.Join("private", "maven", "settings.xml")+" -gs "+filepath.Join("private", "maven", "empty-settings.xml")+" ") ||
+		!strings.Contains(args, "-Daether.connector.http.preemptiveAuth.packagemaze=true") ||
+		!strings.Contains(args, "-Daether.transport.http.preemptiveAuth.packagemaze=true") ||
+		!strings.HasSuffix(args, " -T 4 -s mine.xml") {
 		t.Errorf("MAVEN_ARGS = %s", args)
 	}
 	if set["COURSIER_REPOSITORIES"] != "https://pkg.packagemaze.com/acme/jvm" ||
@@ -66,6 +69,33 @@ func TestContributorConfiguresMavenAndCoursier(t *testing.T) {
 	}
 	if len(files) != 7 || strings.Contains(files["maven/settings.xml"], token) || !strings.Contains(files["coursier/credentials.properties"], token) {
 		t.Errorf("files = %v", files)
+	}
+	if !strings.Contains(files["gradle/init.gradle"], "repository.authentication { basic(BasicAuthentication) }") {
+		t.Errorf("HTTPS Gradle init script missing pre-emptive Basic Auth:\n%s", files["gradle/init.gradle"])
+	}
+}
+
+func TestContributorOmitsPreemptiveAuthOverHTTP(t *testing.T) {
+	feed, err := clientconfig.NewFeed("acme/jvm", "maven", "http://127.0.0.1:8787/acme/jvm", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := recordedFiles{}
+	contribution, err := Contributor(invocation("", "3.9.16", "mvn", "verify"))(clientconfig.Request{
+		Feeds: []clientconfig.Feed{feed}, Token: token, Files: files,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := map[string]string{}
+	for _, v := range contribution.Set {
+		set[v.Name] = v.Value
+	}
+	if strings.Contains(set["MAVEN_ARGS"], "preemptiveAuth") {
+		t.Errorf("HTTP Feed unexpectedly set preemptiveAuth in MAVEN_ARGS: %s", set["MAVEN_ARGS"])
+	}
+	if strings.Contains(files["gradle/init.gradle"], "BasicAuthentication") {
+		t.Errorf("HTTP Feed unexpectedly enabled BasicAuthentication in Gradle init script:\n%s", files["gradle/init.gradle"])
 	}
 }
 

@@ -1,6 +1,9 @@
 package mavenrepo
 
-import "strings"
+import (
+	"net/url"
+	"strings"
+)
 
 const (
 	// GradleInitScriptEnv names the init script for a Gradle that another
@@ -14,13 +17,25 @@ const (
 // a build may forbid the first, and an exclusiveContent rule for a removed
 // repository would hide its packages in the Feed too. Publishing repositories
 // are not touched. An Ivy repository cannot be a Feed, so it stays, without the
-// Token, and the script names its host.
+// Token, and the script names its host. Over HTTPS, it also enables pre-emptive
+// Basic Auth on the redirected Maven repository so Gradle sends the Token on
+// the first request instead of waiting for a 401 challenge.
 func GradleInitScript(repository string) string {
+	preemptiveAuth := ""
+	if isHTTPS(repository) {
+		preemptiveAuth = "\n      repository.authentication.clear()\n      repository.authentication { basic(BasicAuthentication) }"
+	}
 	return strings.NewReplacer(
 		"@FEED@", groovyString(repository),
 		"@USERNAME@", groovyString(username),
 		"@TOKEN_ENV@", groovyString(TokenEnv),
+		"@PREEMPTIVE_AUTH@", preemptiveAuth,
 	).Replace(gradleInitScript)
+}
+
+func isHTTPS(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && strings.EqualFold(parsed.Scheme, "https")
 }
 
 const gradleInitScript = `def feed = new URI(@FEED@)
@@ -40,7 +55,7 @@ def useFeed = { repositories ->
         }
       } catch (IllegalArgumentException ignored) {
         throw new GradleException("maze: the repository '${repository.name}' signs in with an HTTP header, so it cannot use the Feed. Remove its credentials for this build.")
-      }
+      }@PREEMPTIVE_AUTH@
     } else if (repository instanceof IvyArtifactRepository && !isLocal(repository.url) && named.add(repository.url.host)) {
       System.err.println("maze: Gradle asks ${repository.url.host} directly, not the Feed, because it is an Ivy repository.")
     }

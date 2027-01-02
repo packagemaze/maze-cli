@@ -86,12 +86,28 @@ echo "HOLDING=$(grep -rl `+token+` "$PACKAGEMAZE_MAVEN_CONFIG_DIR" | xargs -n1 b
 		"ENV=" + token + " https://pkg.packagemaze.com/acme/jvm\n",
 		"HOLDING=credentials.properties sbt-credentials \n",
 		"new URI('https://pkg.packagemaze.com/acme/jvm')",
+		"repository.authentication { basic(BasicAuthentication) }",
 		"realm=PackageMaze\nhost=pkg.packagemaze.com\nuser=__token__\npassword=" + token + "\n",
 		"[repositories]\n  local\n  packagemaze: https://pkg.packagemaze.com/acme/jvm\n",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("output is missing %q:\n%s", want, output)
 		}
+	}
+	script, err := render(t, "https://pkg.packagemaze.com/acme/jvm/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(script, "-Daether.connector.http.preemptiveAuth.packagemaze=true") ||
+		!strings.Contains(script, "-Daether.transport.http.preemptiveAuth.packagemaze=true") {
+		t.Errorf("HTTPS docker-bundle script missing preemptiveAuth:\n%s", script)
+	}
+	httpScript, err := render(t, "http://127.0.0.1:8787/acme/jvm/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(httpScript, "preemptiveAuth") || strings.Contains(httpScript, "BasicAuthentication") {
+		t.Errorf("HTTP docker-bundle script unexpectedly enabled pre-emptive auth:\n%s", httpScript)
 	}
 	assertEmpty(t, temporary)
 }

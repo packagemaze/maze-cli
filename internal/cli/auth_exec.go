@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -28,9 +29,9 @@ import (
 
 // packageClientContributors is the composition root's choice of package-client
 // configuration for each supported Artifact Protocol.
-func packageClientContributors(hexPublicKey hexrepo.PublicKeySource, invocation maven.Invocation) clientconfig.Registry {
+func packageClientContributors(hexPublicKey hexrepo.PublicKeySource, hexCache *hexrepo.Cache, invocation maven.Invocation) clientconfig.Registry {
 	return clientconfig.Registry{
-		"hex":   hex.Contributor(hexPublicKey),
+		"hex":   hex.Contributor(hexPublicKey, hexCache),
 		"maven": maven.Contributor(invocation),
 		"npm":   npm.Contribute,
 		"nuget": nuget.Contribute,
@@ -71,6 +72,8 @@ type execDependencies struct {
 	MavenVersion func(command string) string
 	// FileExists looks in the working directory; it may be nil.
 	FileExists func(name string) bool
+	// CacheDir returns the user cache directory; defaults to os.UserCacheDir.
+	CacheDir func() (string, error)
 }
 
 func defaultExecDependencies() execDependencies {
@@ -81,6 +84,7 @@ func defaultExecDependencies() execDependencies {
 		Environ:      os.Environ,
 		MavenVersion: maven.InstalledVersion,
 		FileExists:   fileExists,
+		CacheDir:     os.UserCacheDir,
 	}
 }
 
@@ -101,7 +105,7 @@ func newAuthExecCommand(deps auth.Dependencies, execDeps execDependencies) *cobr
 		Long: "Exchange the job's identity token for a PackageMaze Token exactly as exchange-oidc does, then run the command with temporary package-client configuration for each Feed the Token was granted for, and remove it when the command ends.\n\n" +
 			"npm Feeds: a private npm user config (NPM_CONFIG_USERCONFIG, read by npm and pnpm) with the first Feed as the registry and a Feed-URL-scoped credential for each, plus Corepack's registry and token variables for the first Feed (Yarn Berry reads MAZE_TOKEN from the project's .yarnrc.yml). " +
 			"PyPI Feeds: PIP_INDEX_URL and UV_DEFAULT_INDEX for the first Feed, PIP_EXTRA_INDEX_URL and UV_INDEX for the others. " +
-			"One Hex Feed: private Hex and Rebar3 configuration (HEX_HOME, REBAR_GLOBAL_CONFIG_DIR, REBAR_CACHE_DIR) with the Feed's public key, and the Feed in place of hexpm. " +
+			"One Hex Feed: private Hex and Rebar3 configuration with a persistent per-Feed package cache (HEX_HOME, REBAR_CACHE_DIR), an ephemeral Rebar3 config directory (REBAR_GLOBAL_CONFIG_DIR), a cached Feed public key (refreshed every 24 hours or if the Feed key changes), and the Feed in place of hexpm. " +
 			"NuGet Feeds: a private NuGet.Config with the Feeds as the only package sources, which every MSBuild restore reads through RestoreConfigFile, plus NuGetPackageSourceCredentials_packagemaze; an inherited NUGET_API_KEY is removed. " +
 			"One Maven Feed: private Maven settings, named in MAVEN_ARGS, with the Feed as the mirror of every repository (Maven 3.9 or later), COURSIER_REPOSITORIES, COURSIER_CREDENTIALS and COURSIER_MIRRORS for Coursier, SBT_OPTS and SBT_CREDENTIALS for sbt, and an init script that maze adds to a gradle or gradlew command and names in MAZE_GRADLE_INIT_SCRIPT. The Token is in MAZE_TOKEN.\n\n" +
 			"The Token is never printed or passed as an argument. No file holds it except the private credentials files for Coursier and sbt, for a Maven Feed. maze exits with the command's exit status.",
@@ -169,13 +173,34 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 		return fmt.Errorf("create private package-client configuration: %w", err)
 	}
 	defer removeWorkspace(workspace, cmd.ErrOrStderr())
-	hexPublicKey := func(reference string, feedURL *url.URL, token string) (string, error) {
+
+	hexCache := &hexrepo.Cache{BaseDir: execDeps.CacheDir, Now: deps.Now}
+	fetchHexKey := func(reference string, feedURL *url.URL, token string) (string, error) {
 		fetching, fetched := untilSignal(cmd.Context(), signals)
 		key, err := feedPublicKey(fetching, deps, resolved)(reference, feedURL, token)
 		return key, errors.Join(fetched(), err)
 	}
+	var (
+		resolvedHexFeed clientconfig.Feed
+		resolvedHexKey  string
+		hexFromCache    bool
+	)
+	hexPublicKey := fetchHexKey
+	if resolved.Purpose != "publish" {
+		hexPublicKey = hexCache.CachedPublicKey(fetchHexKey, func(feedURL *url.URL, key string, fromCache bool) {
+			for _, feed := range feeds {
+				if feed.ArtifactProtocol == "hex" && feed.BaseURL.String() == feedURL.String() {
+					resolvedHexFeed = feed
+					resolvedHexKey = key
+					hexFromCache = fromCache
+					break
+				}
+			}
+		})
+	}
+
 	inherited := execDeps.Environ()
-	contributors := packageClientContributors(hexPublicKey, maven.Invocation{
+	contributors := packageClientContributors(hexPublicKey, hexCache, maven.Invocation{
 		Command:      argv,
 		Purpose:      resolved.Purpose,
 		LookupEnv:    func(name string) (string, bool) { return lookupEntry(inherited, name) },
@@ -185,6 +210,17 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 	contribution, err := clientconfig.Configure(feeds, result.Token, contributors, workspace)
 	if err != nil {
 		return err
+	}
+	// Restore the clean zero-secret hex.config at exit if the persistent
+	// HEX_HOME was used, so anything the wrapped command wrote to hex.config
+	// (such as `mix hex.user auth`) cannot persist secrets on disk. If
+	// hex.config was not modified, EnsureHexHome skips rewriting it.
+	if resolvedHexFeed.BaseURL != nil && resolvedHexKey != "" {
+		if persistentHexHome, dirErr := hexCache.HexHomeDir(resolvedHexFeed.BaseURL); dirErr == nil && hasContributionVar(contribution.Set, hexrepo.HexHomeEnv, persistentHexHome) {
+			defer func() {
+				_, _ = hexCache.EnsureHexHome(resolvedHexFeed.BaseURL, hexrepo.HexConfig(resolvedHexFeed.BaseURL, resolvedHexKey))
+			}()
+		}
 	}
 	childContribution := contribution
 	childContribution.Clear = append(append([]string(nil), contribution.Clear...), consumedIdentityTokenEnvNames(resolved)...)
@@ -206,9 +242,38 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 		return err
 	}
 	if code != 0 {
+		// If the command failed after using a cached Hex public key (for example
+		// after a Feed was recreated with a new RSA key within the 24h TTL),
+		// check the live public key once. Refresh the cache if the key changed,
+		// and ask the caller to re-run without re-executing the command itself.
+		if hexFromCache && !isSignaledExit(code) {
+			freshKey, fetchErr := fetchHexKey(resolvedHexFeed.Reference, resolvedHexFeed.BaseURL, result.Token)
+			if fetchErr == nil && freshKey != "" && freshKey != resolvedHexKey {
+				if writeErr := hexCache.WritePublicKey(resolvedHexFeed.BaseURL, freshKey); writeErr != nil {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "maze auth exec: public key for Feed %s changed, but could not update cached key: %v\n", resolvedHexFeed.Reference, writeErr)
+				} else {
+					hexCache.InvalidateRegistryCache(resolvedHexFeed.BaseURL)
+					resolvedHexKey = freshKey
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "maze auth exec: public key for Feed %s changed; refreshed cached key and Hex registry index — re-run the command\n", resolvedHexFeed.Reference)
+				}
+			}
+		}
 		return &ExitError{Code: code}
 	}
 	return nil
+}
+
+func hasContributionVar(vars []clientconfig.Var, name string, value string) bool {
+	for _, v := range vars {
+		if strings.EqualFold(v.Name, name) && v.Value == value {
+			return true
+		}
+	}
+	return false
+}
+
+func isSignaledExit(code int) bool {
+	return code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM) || code == 128+int(syscall.SIGHUP)
 }
 
 // lookupEntry reads a variable from NAME=value entries. Names compare without

@@ -123,12 +123,27 @@ var tlsPins = []string{
 	"-Dmaven.resolver.transport=auto",
 }
 
+// preemptiveAuthPins enable pre-emptive Basic Auth strictly for the Feed's own
+// server ID over HTTPS, avoiding a 401 challenge roundtrip without affecting
+// any other repository in the build.
+var preemptiveAuthPins = []string{
+	// Maven 3.9 reads this one.
+	"-Daether.connector.http.preemptiveAuth." + repositoryID + "=true",
+	// Maven 4 reads this one.
+	"-Daether.transport.http.preemptiveAuth." + repositoryID + "=true",
+}
+
 // MavenArgs is the value of MAVEN_ARGS that makes Maven read settingsPath and
 // no other settings. Both paths are already quoted for the shell that expands
-// them. Maven 3.9 ignores maven.project.settings, and has no such file. The
-// inherited value goes after it.
-func MavenArgs(settingsPath string, emptyPath string) string {
-	return "-s " + settingsPath + " -gs " + emptyPath + " -Dmaven.project.settings=" + emptyPath + " " + strings.Join(tlsPins, " ")
+// them. Maven 3.9 ignores maven.project.settings, and has no such file. When
+// feedURL uses HTTPS, it also enables pre-emptive Basic Auth for the Feed's
+// server ID. The inherited value goes after it.
+func MavenArgs(settingsPath string, emptyPath string, feedURL *url.URL) string {
+	args := "-s " + settingsPath + " -gs " + emptyPath + " -Dmaven.project.settings=" + emptyPath + " " + strings.Join(tlsPins, " ")
+	if feedURL != nil && strings.EqualFold(feedURL.Scheme, "https") {
+		args += " " + strings.Join(preemptiveAuthPins, " ")
+	}
+	return args
 }
 
 // insecureSwitch matches a -D or --define of a property that turns off part of
