@@ -401,7 +401,7 @@ func statusError(response *http.Response, endpoint string, request CITokenReques
 
 func validCIExchangePurpose(value string) bool {
 	switch strings.TrimSpace(value) {
-	case "docker-build", "install", "publish", "test":
+	case "install", "publish", "test":
 		return true
 	default:
 		return false

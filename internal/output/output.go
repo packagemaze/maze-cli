@@ -46,6 +46,7 @@ type WriteConfig struct {
 	Format           Format
 	OutputName       string
 	GitHubOutputPath string
+	TokenFilePath    string
 	Stdout           io.Writer
 	Stderr           io.Writer
 }
@@ -82,20 +83,21 @@ func Write(result Result, config WriteConfig) error {
 		if err := validateLineValue("token", result.Token); err != nil {
 			return err
 		}
-		return writeJSON(stdout, result)
+		return writeJSON(stdout, result, config.TokenFilePath)
 	case FormatShell:
-		return writeShell(stdout, result)
+		return writeShell(stdout, result, config.TokenFilePath)
 	case FormatGitHubOutput:
-		return writeGitHubOutput(stdout, result, config.OutputName, config.GitHubOutputPath)
+		return writeGitHubOutput(stdout, result, config.OutputName, config.GitHubOutputPath, config.TokenFilePath)
 	default:
 		_, _ = stderr.Write([]byte{})
 		return fmt.Errorf("format must be token, json, shell, or github-output")
 	}
 }
 
-func writeJSON(writer io.Writer, result Result) error {
+func writeJSON(writer io.Writer, result Result, tokenFilePath string) error {
 	payload := struct {
 		Token            string          `json:"token"`
+		TokenFile        string          `json:"token_file,omitempty"`
 		ExpiresAt        string          `json:"expires_at"`
 		TokenType        string          `json:"token_type"`
 		Feed             string          `json:"feed,omitempty"`
@@ -110,6 +112,7 @@ func writeJSON(writer io.Writer, result Result) error {
 		Feeds            json.RawMessage `json:"feeds,omitempty"`
 	}{
 		Token:            result.Token,
+		TokenFile:        tokenFilePath,
 		ExpiresAt:        result.ExpiresAt.UTC().Format(time.RFC3339),
 		TokenType:        result.TokenType,
 		Feed:             result.Feed,
@@ -154,11 +157,14 @@ func escapeJSONControls(encoded string) string {
 	return out.String()
 }
 
-func writeShell(writer io.Writer, result Result) error {
+func writeShell(writer io.Writer, result Result, tokenFilePath string) error {
 	several := len(result.FeedReferences) > 1
 	exports := []namedValue{
 		{name: "MAZE_TOKEN", value: result.Token},
 		{name: "MAZE_TOKEN_EXPIRES_AT", value: result.ExpiresAt.UTC().Format(time.RFC3339)},
+	}
+	if strings.TrimSpace(tokenFilePath) != "" {
+		exports = append(exports, namedValue{name: "MAZE_TOKEN_FILE", value: tokenFilePath})
 	}
 	if several {
 		exports = append(exports, namedValue{name: "MAZE_FEEDS", value: strings.Join(result.FeedReferences, " ")})
@@ -188,7 +194,7 @@ func writeShell(writer io.Writer, result Result) error {
 	return nil
 }
 
-func writeGitHubOutput(writer io.Writer, result Result, outputName string, outputPath string) error {
+func writeGitHubOutput(writer io.Writer, result Result, outputName string, outputPath string, tokenFilePath string) error {
 	if strings.TrimSpace(outputPath) == "" {
 		return fmt.Errorf("github-output format requires GITHUB_OUTPUT to be set")
 	}
@@ -196,6 +202,9 @@ func writeGitHubOutput(writer io.Writer, result Result, outputName string, outpu
 		outputName = "token"
 	}
 	outputs := []namedValue{{name: outputName, value: result.Token}}
+	if strings.TrimSpace(tokenFilePath) != "" {
+		outputs = append(outputs, namedValue{name: "token_file", value: tokenFilePath})
+	}
 	if len(result.FeedReferences) > 1 {
 		// The hyphen keeps this name apart from every --output-name and every
 		// metadata output, which allow only letters, digits, and underscores.

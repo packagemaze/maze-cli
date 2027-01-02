@@ -8,7 +8,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/packagemaze/maze-cli/internal/auth"
-	"github.com/packagemaze/maze-cli/internal/doctor"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
 	"github.com/packagemaze/maze-cli/internal/identity"
 	"github.com/packagemaze/maze-cli/internal/initcmd"
@@ -27,14 +26,10 @@ func NewRootCommand(deps auth.Dependencies) *cobra.Command {
 }
 
 func NewRootCommandWithPublishDependencies(deps auth.Dependencies, publishDeps publishcmd.Dependencies) *cobra.Command {
-	return NewRootCommandWithDependencies(deps, publishDeps, doctor.Dependencies{})
+	return NewRootCommandWithAllDependencies(deps, publishDeps, initcmd.DefaultDependencies())
 }
 
-func NewRootCommandWithDependencies(deps auth.Dependencies, publishDeps publishcmd.Dependencies, doctorDeps doctor.Dependencies) *cobra.Command {
-	return NewRootCommandWithAllDependencies(deps, publishDeps, doctorDeps, initcmd.DefaultDependencies())
-}
-
-func NewRootCommandWithAllDependencies(deps auth.Dependencies, publishDeps publishcmd.Dependencies, doctorDeps doctor.Dependencies, initDeps initcmd.Dependencies) *cobra.Command {
+func NewRootCommandWithAllDependencies(deps auth.Dependencies, publishDeps publishcmd.Dependencies, initDeps initcmd.Dependencies) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "maze",
 		Short:         "PackageMaze command line interface",
@@ -45,7 +40,6 @@ func NewRootCommandWithAllDependencies(deps auth.Dependencies, publishDeps publi
 	root.AddCommand(newInitCommand(deps, initDeps))
 	root.AddCommand(newAuthCommand(deps))
 	root.AddCommand(newPublishCommand(deps, publishDeps))
-	root.AddCommand(newDoctorCommand(deps, doctorDeps))
 	return root
 }
 
@@ -79,13 +73,13 @@ func newAuthCommand(deps auth.Dependencies) *cobra.Command {
 	authCommand.AddCommand(newExchangeOIDCCommand(deps))
 	authCommand.AddCommand(newShowIdentityCommand(deps))
 	authCommand.AddCommand(newAuthExecCommand(deps, defaultExecDependencies()))
-	authCommand.AddCommand(newAuthDockerBundleCommand(deps, defaultDockerBundleDependencies()))
 	return authCommand
 }
 
 func newExchangeOIDCCommand(deps auth.Dependencies) *cobra.Command {
 	var config auth.Config
 	var reportedRef, reportedCommit string
+	var outputFile string
 	command := &cobra.Command{
 		Use:   "exchange-oidc",
 		Short: "Exchange a workload identity token for a PackageMaze Token",
@@ -94,7 +88,8 @@ func newExchangeOIDCCommand(deps auth.Dependencies) *cobra.Command {
 			"On any other platform PackageMaze has an access rule for, request the platform's identity token for the PackageMaze audience and pass it with --identity-token-stdin, --identity-token-file, or an environment variable; maze names no provider, so the token's issuer selects one. " +
 			"When the platform adds the identity token to the request itself, pass --identity-token-injected. --provider manual is for local development only.",
 		Example: "  maze auth exchange-oidc --feed your-org/your-feed --purpose install --format github-output\n" +
-			"  maze auth exchange-oidc --feed your-org/your-feed --purpose publish --format github-output" + "\n" +
+			"  maze auth exchange-oidc --feed your-org/your-feed --purpose install --output-file /tmp/maze-token\n" +
+			"  maze auth exchange-oidc --feed your-org/your-feed --purpose publish --format github-output\n" +
 			"  your-platform-token-command | maze auth exchange-oidc --identity-token-stdin --feed your-org/your-feed --purpose install\n" +
 			"  maze auth exchange-oidc --identity-token-injected --feed your-org/your-feed --purpose install\n" +
 			"  maze auth exchange-oidc --feed your-org/npm --feed your-org/pypi --purpose install",
@@ -121,6 +116,16 @@ func newExchangeOIDCCommand(deps auth.Dependencies) *cobra.Command {
 			if resolved.Verbose {
 				_, _ = fmt.Fprint(cmd.ErrOrStderr(), providerDiagnostic(resolved, result.Provider))
 			}
+			writtenFile := ""
+			if cmd.Flags().Changed("output-file") {
+				if err := output.WriteTokenFile(outputFile, result.Token); err != nil {
+					return err
+				}
+				writtenFile = strings.TrimSpace(outputFile)
+				if !cmd.Flags().Changed("format") && !cmd.Flags().Changed("json") {
+					return nil
+				}
+			}
 			githubOutputPath := ""
 			if value, ok := runDeps.Env("GITHUB_OUTPUT"); ok {
 				githubOutputPath = value
@@ -129,12 +134,16 @@ func newExchangeOIDCCommand(deps auth.Dependencies) *cobra.Command {
 				Format:           resolved.FormatValue,
 				OutputName:       resolved.OutputName,
 				GitHubOutputPath: githubOutputPath,
+				TokenFilePath:    writtenFile,
 				Stdout:           cmd.OutOrStdout(),
 				Stderr:           cmd.ErrOrStderr(),
 			})
 		},
 	}
 	bindExchangeFlags(command, &config, &reportedRef, &reportedCommit)
+	command.Flags().StringVar(&outputFile, "output-file", "", "Write the raw Token Secret to this mode-0600 file; suppresses raw token stdout unless --format or --json is also set")
+	_ = command.MarkFlagRequired("feed")
+	_ = command.MarkFlagRequired("purpose")
 	return command
 }
 
@@ -145,7 +154,7 @@ func bindExchangeFlags(command *cobra.Command, config *auth.Config, reportedRef 
 	flags.StringVar(&config.BaseURL, "base-url", "", "PackageMaze API Domain base URL (default: MAZE_BASE_URL, else https://api.packagemaze.com)")
 	flags.StringVar(&config.APIURL, "api-url", "", "Full PackageMaze API root URL override (default: {base-url}/v1)")
 	flags.StringArrayVar(&config.Feeds, "feed", nil, "PackageMaze Feed in `org/feed` form. Repeat it, up to 20 times, to get one Token for several Feeds of one Organization; not with --purpose publish")
-	flags.StringVar(&config.Purpose, "purpose", "", "Token request purpose: install, publish, docker-build, or test")
+	flags.StringVar(&config.Purpose, "purpose", "", "Token request purpose: install, publish, or test")
 	flags.StringVar(&config.Package, "package", "", "Package name, accepted with --purpose publish only. Optional: it has no effect on what the Token may publish")
 	flags.StringVar(&config.Provider, "provider", "auto", providerFlagHelp)
 	flags.StringVar(&config.Audience, "audience", "", "OIDC audience to request or expect (default: {base-url})")
@@ -164,8 +173,6 @@ func bindExchangeFlags(command *cobra.Command, config *auth.Config, reportedRef 
 	flags.BoolVar(&config.AllowInsecureLocalhost, "allow-insecure-localhost", false, "Allow http URLs only for localhost development")
 	flags.BoolVar(&config.AllowGitHubOutputOutside, "allow-github-output-outside-actions", false, "Allow github-output format outside GitHub Actions for tests")
 	_ = flags.MarkHidden("allow-github-output-outside-actions")
-	_ = command.MarkFlagRequired("feed")
-	_ = command.MarkFlagRequired("purpose")
 }
 
 const providerFlagHelp = "Provider to name: auto, github, circleci, oidc, or manual. auto names github or circleci only when maze requests the identity token from that platform itself, and otherwise lets the token's issuer select one; manual is for local development only"
@@ -322,54 +329,3 @@ func newPublishCommand(authDeps auth.Dependencies, publishDeps publishcmd.Depend
 }
 
 const profileFlagHelp = "Profile saved by maze auth login to read the Token from when the Token variable is unset for its own Organization's Feeds (default: the one profile saved for each Feed's Organization). In CI a profile is read only when this is given"
-
-func newDoctorCommand(authDeps auth.Dependencies, doctorDeps doctor.Dependencies) *cobra.Command {
-	var config doctor.Config
-	command := &cobra.Command{
-		Use:   "doctor",
-		Short: "Diagnose a repository's PackageMaze setup without changing it",
-		Long: "Read the repository's package-client configuration (.npmrc, .yarnrc.yml, bunfig.toml, pnpm-workspace.yaml, package.json, requirements files, pip.conf, pyproject.toml, uv.toml, Pipfile, mix.exs, mix.lock, rebar.config, NuGet.Config, MSBuild project files, pom.xml, settings.xml, .mvn, Gradle build scripts, gradle.properties, and GitHub workflows using packagemaze/setup-maze or Hex settings), " +
-			"say which PackageMaze Feed it points at or that none does, and check each setting's shape against the Feed's URLs.\n\n" +
-			"With a Token (MAZE_TOKEN, or a profile maze auth login saved), make one read-only request per Feed to prove the Token is accepted for reads. " +
-			"The command writes nothing, prints no Token value, and contacts only the PackageMaze Package Client Domain. It exits non-zero only when a check failed.",
-		Example: "  maze doctor\n" +
-			"  maze doctor --format json\n" +
-			"  maze doctor --dir packages/app --feed your-org/your-feed",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			runDeps := doctorDeps
-			if runDeps.Env == nil {
-				runDeps.Env = authDeps.Env
-			}
-			if runDeps.ConfigDir == nil {
-				runDeps.ConfigDir = authDeps.ConfigDir
-			}
-			if runDeps.SecretStore == nil {
-				runDeps.SecretStore = authDeps.SecretStore
-			}
-			if runDeps.HTTPClient == nil {
-				runDeps.HTTPClient = authDeps.HTTPClient
-			}
-			report, resolved, err := doctor.Run(cmd.Context(), config, runDeps)
-			if err != nil {
-				return err
-			}
-			if err := doctor.Write(report, resolved.FormatValue, cmd.OutOrStdout(), resolved.Tokens...); err != nil {
-				return err
-			}
-			return report.FailureError()
-		},
-	}
-	flags := command.Flags()
-	flags.StringVar(&config.Dir, "dir", ".", "Repository directory to diagnose; its parents up to the repository root are read too")
-	flags.StringVar(&config.Feed, "feed", "", "Diagnose this PackageMaze Feed (org/feed) even when no file names it")
-	flags.StringVar(&config.Format, "format", string(doctor.FormatMarkdown), "Output format: markdown or json")
-	flags.BoolVar(&config.JSONAlias, "json", false, "Alias for --format json")
-	flags.StringVar(&config.TokenEnv, "token-env", endpoint.DefaultTokenEnv, "Environment variable holding the PackageMaze Token to test; its value is never printed")
-	flags.StringVar(&config.Profile, "profile", "", profileFlagHelp)
-	flags.StringVar(&config.PackageClientURL, "package-client-url", "", endpoint.PackageClientURLFlagHelp)
-	flags.BoolVar(&config.Offline, "offline", false, "Skip the live Token check; read files only")
-	flags.DurationVar(&config.Timeout, "timeout", 15*time.Second, "HTTP timeout for the live Token check")
-	flags.BoolVar(&config.AllowInsecureLocalhost, "allow-insecure-localhost", false, "Allow http URLs only for localhost development")
-	return command
-}

@@ -116,10 +116,9 @@ items below are deliberately addressed.
 
 - [ ] CLI concepts use Feed, Artifact Protocol, Format Adapter, Token,
   Token Secret, Token Scope, API Domain, and Package Client Domain consistently.
-- [ ] Auth commands support install, publish, docker-build, and test workflows
-  without privileging one Artifact Protocol.
-- [ ] Future setup commands can configure npm, PyPI, Maven, NuGet, OCI/Docker,
-  Cargo, RubyGems, Composer, Conda, and other Artifact Protocol clients through
-  adapter-owned instructions.
+- [ ] Auth commands support install, publish, and test workflows without
+  privileging one Artifact Protocol.
+- [ ] `maze` remains protocol-agnostic and never generates package-client
+  configuration files, BuildKit shell bundles, or local repository linters.
 - [ ] Published setup workflows have meaningful end-to-end tests before being
   documented as supported.

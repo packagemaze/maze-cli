@@ -12,6 +12,7 @@ import (
 	"github.com/packagemaze/maze-cli/internal/auth"
 	"github.com/packagemaze/maze-cli/internal/endpoint"
 	"github.com/packagemaze/maze-cli/internal/login"
+	"github.com/packagemaze/maze-cli/internal/output"
 	"github.com/packagemaze/maze-cli/internal/servertext"
 	"github.com/packagemaze/maze-cli/internal/tokensource"
 )
@@ -25,12 +26,14 @@ type profileLookupFlags struct {
 
 func newAuthTokenCommand(deps auth.Dependencies) *cobra.Command {
 	var flags profileLookupFlags
+	var outputFile string
 	command := &cobra.Command{
 		Use:   "token",
-		Short: "Print a saved profile's PackageMaze Token from the OS keyring",
-		Long: "Read the PackageMaze Token for an Organization or saved profile from the OS keyring and print only the raw Token Secret to stdout.\n\n" +
-			"Use this inside a user-level credential helper (such as a pnpm tokenHelper wrapper script) or pipe it to commands that accept --token-stdin.",
+		Short: "Print or write a saved profile's PackageMaze Token from the OS keyring",
+		Long: "Read the PackageMaze Token for an Organization or saved profile from the OS keyring and print the raw Token Secret to stdout, or write it to a mode-0600 file with --output-file.\n\n" +
+			"Use this inside a user-level credential helper, pipe it to commands that accept --token-stdin, or pass --output-file to tools such as Docker BuildKit --secret.",
 		Example: "  maze auth token --org your-org\n" +
+			"  maze auth token --org your-org --output-file /tmp/maze-token\n" +
 			"  maze auth token --profile release",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -38,11 +41,15 @@ func newAuthTokenCommand(deps auth.Dependencies) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("output-file") {
+				return output.WriteTokenFile(outputFile, source.Token)
+			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), source.Token)
 			return err
 		},
 	}
 	bindProfileLookupFlags(command, &flags)
+	command.Flags().StringVar(&outputFile, "output-file", "", "Write the raw Token Secret to this mode-0600 file instead of printing it to stdout")
 	return command
 }
 
