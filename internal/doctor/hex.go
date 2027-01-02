@@ -425,35 +425,43 @@ func uniqueChecks(checks []Check) []Check {
 	return result
 }
 
-// settleSetupMazeProtocols gives a setup-maze step the Hex, NuGet, or Maven
-// protocol when such a client uses the same Feed, or Hex when only Mix or Rebar3 runs in
-// its job. A Feed an npm or Python client names keeps the protocol it had.
-func settleSetupMazeProtocols(declarations []Declaration) {
-	hex := map[string]bool{}
-	named := map[string]ArtifactProtocol{}
-	other := map[string]bool{}
-	for _, declaration := range declarations {
-		if declaration.Feed == nil || declaration.Client == githubActionsClient {
-			continue
-		}
-		switch declaration.Protocol {
-		case ProtocolHex:
-			hex[declaration.Feed.Slug()] = true
-		case ProtocolNuGet, ProtocolMaven:
-			named[declaration.Feed.Slug()] = declaration.Protocol
-		case ProtocolNpm, ProtocolPyPI:
-			other[declaration.Feed.Slug()] = true
-		}
+// scanHexFilesOnly reads Hex project files in a nested sub-project without
+// re-scanning repository workflows.
+func scanHexFilesOnly(p *project, domain packageClientDomain, env ci.LookupEnv) reading {
+	files := readHexFiles(p, domain)
+	if !files.clients.any() {
+		return reading{}
 	}
-	for index := range declarations {
-		declaration := &declarations[index]
-		if declaration.Feed == nil || declaration.Client != githubActionsClient || other[declaration.Feed.Slug()] {
-			continue
-		}
-		if hex[declaration.Feed.Slug()] || (declaration.Protocol == ProtocolUnknown && declaration.hexJob) {
-			declaration.Protocol = ProtocolHex
-		} else if protocol, ok := named[declaration.Feed.Slug()]; ok {
-			declaration.Protocol = protocol
-		}
+	result := files.reading
+	result.hex = true
+	clients := files.clients
+	rebarKeyMissing := !files.rebarKeyed && !files.rebarUnknown
+	environment := hexVariableSettings("", clients.name(), func(name string) string { return envValue(env, name) }, func(name string) string { return name })
+	for key, value := range environment {
+		value.source = environmentSourcePrefix + value.setting
+		value.dynamic = false
+		environment[key] = value
 	}
+	_, environmentTrusted := environment[hexTrustedMirror]
+	for _, settings := range files.mixProjects {
+		result.merge(hexSettingReading(domain, settings, hexClients{mix: true}, true, environmentTrusted, false))
+	}
+	projects := files.mixProjects
+	if len(projects) == 0 {
+		projects = []hexSettings{nil}
+	}
+	mixKeyUnknown := false
+	for _, settings := range projects {
+		effective := environment.over(settings)
+		result.add(hexRouteChecks(domain, effective, clients, mirrorFeed(domain, settings, files.rebarFeed), false, rebarKeyMissing && files.clients.rebar3)...)
+		mixKeyUnknown = mixKeyUnknown || clients.mix && trustedMirrorNamesFeed(domain, effective)
+	}
+	if mixKeyUnknown {
+		p.notes = append(p.notes, NotChecked{Check: hexKeyCheckName, Reason: "A mirror setting points Mix at a Feed, but Mix verifies hexpm with Hex.pm's own keys, and so rejects a Feed, until user-level Hex configuration holds the Feed's public key. That configuration was not read. To set it: mix hex.repo add hexpm <feed> --fetch-public-key <fingerprint> --auth-key <key> --no-oauth-exchange."})
+	}
+	if !trustedMirrorNamesFeed(domain, environment) {
+		result.add(files.rebarRouteChecks...)
+	}
+	result.checks = uniqueChecks(result.checks)
+	return result
 }

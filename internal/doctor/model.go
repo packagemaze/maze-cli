@@ -95,6 +95,9 @@ type Declaration struct {
 
 	// hexJob marks a setup-maze step whose job runs Mix or Rebar3.
 	hexJob bool
+	// ambiguousProtocol marks a workflow setup-maze step whose protocol could
+	// not be determined unambiguously (for example a polyglot job or feeds: input).
+	ambiguousProtocol bool
 }
 
 // committed says whether a repository file, rather than a workflow step or the

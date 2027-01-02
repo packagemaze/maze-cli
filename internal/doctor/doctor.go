@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -154,7 +156,7 @@ func Run(ctx context.Context, config Config, deps Dependencies) (Report, Resolve
 			}
 			prober = NewHTTPProber(httpClient, resolved.AllowInsecureLocalhost)
 		}
-		probed, notes := probeFeeds(ctx, prober, feeds, tokensByOrganization(results), otherDomainOrganizations(results))
+		probed, notes := probeFeeds(ctx, prober, feeds, tokensByOrganization(results), otherDomainOrganizations(results), resolved.TargetFeed != nil)
 		checks = append(checks, probed...)
 		notChecked = append(notChecked, notes...)
 	}
@@ -240,8 +242,248 @@ func scanProject(project *project, domain packageClientDomain, env ci.LookupEnv)
 	scan.merge(scanNuGet(project, domain))
 	scan.merge(scanMaven(project, domain, env))
 	scan.merge(scanGradle(project, domain))
+	scanNestedProjects(project, scan, domain, env)
 	settleSetupMazeProtocols(scan.declarations)
+	scan.declarations = uniqueDeclarations(scan.declarations)
+	scan.checks = uniqueChecks(scan.checks)
 	return scan
+}
+
+func scanNestedProjects(project *project, scan *projectScan, domain packageClientDomain, env ci.LookupEnv) {
+	configsRead := 0
+	hitLimit := false
+	consume := func() bool {
+		if configsRead >= maxNestedConfigs {
+			hitLimit = true
+			return false
+		}
+		configsRead++
+		return true
+	}
+	readUnread := func(dir string, name string) (projectFile, bool) {
+		filePath := path.Join(dir, name)
+		if project.wasRead(filePath) {
+			return projectFile{}, false
+		}
+		file, outcome := project.read(filePath)
+		return file, outcome == readOK
+	}
+
+	for _, subDir := range project.nestedDirs() {
+		if hitLimit {
+			break
+		}
+		entries, err := fs.ReadDir(project.fsys, subDir)
+		if err != nil {
+			continue
+		}
+		files := map[string]bool{}
+		var reqNames []string
+		var nugetName string
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			files[name] = true
+			if isRequirementsFile(name) {
+				reqNames = append(reqNames, name)
+			}
+			if nugetName == "" && strings.EqualFold(name, nugetConfigNames[0]) {
+				nugetName = name
+			}
+		}
+
+		subPnpmInUse := files["pnpm-lock.yaml"]
+		if files["package.json"] && !project.wasRead(path.Join(subDir, "package.json")) {
+			if file, ok := readUnread(subDir, "package.json"); ok {
+				result, usesPnpm := readPackageJSON(file, domain)
+				scan.merge(result)
+				subPnpmInUse = subPnpmInUse || usesPnpm
+			}
+		}
+		if files["pnpm-workspace.yaml"] && !project.wasRead(path.Join(subDir, "pnpm-workspace.yaml")) {
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, "pnpm-workspace.yaml"); ok {
+				result, descriptors := readPnpmWorkspace(file, domain)
+				scan.merge(result)
+				if scan.pnpmDescriptors == nil {
+					scan.pnpmDescriptors = map[string]pnpmRegistryDescriptor{}
+				}
+				for slug, descriptor := range descriptors {
+					if _, exists := scan.pnpmDescriptors[slug]; !exists {
+						scan.pnpmDescriptors[slug] = descriptor
+					}
+				}
+				if !scan.pnpmInUse {
+					scan.pnpmWorkspaceSource = file.path
+					scan.pnpmInUse = true
+				}
+				subPnpmInUse = true
+			}
+		}
+		if files[".npmrc"] && !project.wasRead(path.Join(subDir, ".npmrc")) {
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, ".npmrc"); ok {
+				inheritsPnpm := scan.pnpmInUse && !files["package-lock.json"] && !files["yarn.lock"] && !files["bun.lock"] && !files["bun.lockb"]
+				scan.merge(readNpmrc(file, domain, subPnpmInUse || inheritsPnpm))
+			}
+		}
+		if files[".yarnrc.yml"] && !project.wasRead(path.Join(subDir, ".yarnrc.yml")) {
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, ".yarnrc.yml"); ok {
+				scan.merge(readYarnrc(file, domain))
+			}
+		}
+		if files["bunfig.toml"] && !project.wasRead(path.Join(subDir, "bunfig.toml")) {
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, "bunfig.toml"); ok {
+				scan.merge(readBunfig(file, domain))
+			}
+		}
+		for _, name := range reqNames {
+			if project.wasRead(path.Join(subDir, name)) {
+				continue
+			}
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, name); ok {
+				scan.merge(readRequirements(file, domain))
+			}
+		}
+		if hitLimit {
+			break
+		}
+		for _, name := range []string{"pip.conf", "pip.ini"} {
+			if files[name] && !project.wasRead(path.Join(subDir, name)) {
+				if !consume() {
+					break
+				}
+				if file, ok := readUnread(subDir, name); ok {
+					scan.merge(readPipConf(file, domain))
+				}
+			}
+		}
+		if hitLimit {
+			break
+		}
+		if files["pyproject.toml"] && !project.wasRead(path.Join(subDir, "pyproject.toml")) {
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, "pyproject.toml"); ok {
+				scan.merge(readPyproject(file, domain))
+			}
+		}
+		if files["uv.toml"] && !project.wasRead(path.Join(subDir, "uv.toml")) {
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, "uv.toml"); ok {
+				scan.merge(readUvToml(file, domain))
+			}
+		}
+		if files["Pipfile"] && !project.wasRead(path.Join(subDir, "Pipfile")) {
+			if !consume() {
+				break
+			}
+			if file, ok := readUnread(subDir, "Pipfile"); ok {
+				scan.merge(readPipfile(file, domain))
+			}
+		}
+		if nugetName != "" && !project.wasRead(path.Join(subDir, nugetName)) {
+			if !consume() {
+				break
+			}
+			sub := project.atSubdir(subDir)
+			scan.merge(scanNuGet(sub, domain))
+			project.mergeMetadata(sub)
+		}
+		hasUnreadMaven := (files["pom.xml"] && !project.wasRead(path.Join(subDir, "pom.xml"))) ||
+			(files["settings.xml"] && !project.wasRead(path.Join(subDir, "settings.xml"))) ||
+			(project.existsIn(subDir, ".mvn/settings.xml") && !project.wasRead(path.Join(subDir, ".mvn/settings.xml")))
+		if hasUnreadMaven {
+			if !consume() {
+				break
+			}
+			sub := project.atSubdir(subDir)
+			scan.merge(scanMaven(sub, domain, env))
+			project.mergeMetadata(sub)
+		}
+		hasUnreadGradle := false
+		for _, name := range []string{"settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"} {
+			if files[name] && !project.wasRead(path.Join(subDir, name)) {
+				hasUnreadGradle = true
+				break
+			}
+		}
+		if hasUnreadGradle {
+			if !consume() {
+				break
+			}
+			sub := project.atSubdir(subDir)
+			scan.merge(scanGradle(sub, domain))
+			project.mergeMetadata(sub)
+		}
+		hasUnreadHex := (files["mix.exs"] && !project.wasRead(path.Join(subDir, "mix.exs"))) ||
+			(files["rebar.config"] && !project.wasRead(path.Join(subDir, "rebar.config")))
+		if hasUnreadHex {
+			if !consume() {
+				break
+			}
+			sub := project.atSubdir(subDir)
+			scan.merge(scanHexFilesOnly(sub, domain, env))
+			project.mergeMetadata(sub)
+		}
+	}
+	if hitLimit {
+		project.addNote(NotChecked{
+			Check:  "nested_project_scan",
+			Reason: fmt.Sprintf("Stopped scanning nested project files after %d config files; pass --dir to diagnose a specific sub-project.", maxNestedConfigs),
+		})
+	}
+}
+
+func uniqueDeclarations(declarations []Declaration) []Declaration {
+	type key struct {
+		source   string
+		client   string
+		protocol ArtifactProtocol
+		setting  string
+		url      string
+		feedSlug string
+	}
+	seen := map[key]bool{}
+	result := make([]Declaration, 0, len(declarations))
+	for _, declaration := range declarations {
+		slug := ""
+		if declaration.Feed != nil {
+			slug = declaration.Feed.Slug()
+		}
+		k := key{
+			source:   declaration.Source,
+			client:   declaration.Client,
+			protocol: declaration.Protocol,
+			setting:  declaration.Setting,
+			url:      declaration.URL,
+			feedSlug: slug,
+		}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		result = append(result, declaration)
+	}
+	return result
 }
 
 func collectFeeds(declarations []Declaration) []FeedReport {
@@ -301,17 +543,25 @@ func crossChecks(feeds []FeedReport, scan *projectScan) []Check {
 	}
 	committedNpm := map[string]bool{}
 	committedAny := map[string]bool{}
+	committedByProtocol := map[ArtifactProtocol]map[string]bool{}
 	for _, declaration := range scan.declarations {
 		if !declaration.committed() {
 			continue
 		}
-		committedAny[declaration.Feed.Slug()] = true
+		slug := declaration.Feed.Slug()
+		committedAny[slug] = true
+		if declaration.Protocol != ProtocolUnknown {
+			if committedByProtocol[declaration.Protocol] == nil {
+				committedByProtocol[declaration.Protocol] = map[string]bool{}
+			}
+			committedByProtocol[declaration.Protocol][slug] = true
+		}
 		if declaration.Protocol == ProtocolNpm && declaration.Client != "pnpm" {
-			committedNpm[declaration.Feed.Slug()] = true
+			committedNpm[slug] = true
 		}
 	}
 	checks = append(checks, protocolConflictChecks(scan.declarations)...)
-	checks = append(checks, ciFeedChecks(scan.declarations, committedAny)...)
+	checks = append(checks, ciFeedChecksWithProtocols(scan.declarations, committedAny, committedByProtocol)...)
 	if scan.pnpmInUse {
 		for _, feed := range feeds {
 			if feed.Protocol == ProtocolNpm && committedNpm[feed.Slug()] {
@@ -380,17 +630,23 @@ func protocolConflictChecks(declarations []Declaration) []Check {
 	return checks
 }
 
+func formatCommittedFeedNames(committed map[string]bool) string {
+	keys := sortedKeys(committed)
+	if len(keys) > maxListedCommittedFeeds {
+		return fmt.Sprintf("%s, and %d more", strings.Join(keys[:maxListedCommittedFeeds], ", "), len(keys)-maxListedCommittedFeeds)
+	}
+	return strings.Join(keys, ", ")
+}
+
 func ciFeedChecks(declarations []Declaration, committed map[string]bool) []Check {
+	return ciFeedChecksWithProtocols(declarations, committed, nil)
+}
+
+func ciFeedChecksWithProtocols(declarations []Declaration, committed map[string]bool, committedByProtocol map[ArtifactProtocol]map[string]bool) []Check {
 	if len(committed) == 0 {
 		return nil
 	}
-	keys := sortedKeys(committed)
-	var committedNames string
-	if len(keys) > maxListedCommittedFeeds {
-		committedNames = fmt.Sprintf("%s, and %d more", strings.Join(keys[:maxListedCommittedFeeds], ", "), len(keys)-maxListedCommittedFeeds)
-	} else {
-		committedNames = strings.Join(keys, ", ")
-	}
+	allCommittedNames := formatCommittedFeedNames(committed)
 	type mismatchKey struct {
 		source string
 		slug   string
@@ -398,8 +654,16 @@ func ciFeedChecks(declarations []Declaration, committed map[string]bool) []Check
 	seen := map[mismatchKey]bool{}
 	var checks []Check
 	for _, declaration := range declarations {
-		if declaration.Client != githubActionsClient || declaration.Feed == nil || committed[declaration.Feed.Slug()] {
+		if declaration.Client != githubActionsClient || declaration.Feed == nil || committed[declaration.Feed.Slug()] || declaration.ambiguousProtocol {
 			continue
+		}
+		committedNames := allCommittedNames
+		if declaration.Protocol != ProtocolUnknown && len(committedByProtocol) > 0 {
+			matchingProtocol := committedByProtocol[declaration.Protocol]
+			if len(matchingProtocol) == 0 {
+				continue
+			}
+			committedNames = formatCommittedFeedNames(matchingProtocol)
 		}
 		key := mismatchKey{source: declaration.Source, slug: declaration.Feed.Slug()}
 		if seen[key] {
@@ -431,14 +695,22 @@ type feedProbeOutcome struct {
 // cancels sibling probes on the first sign that PackageMaze cannot be reached
 // or is throttling this client, so a run never waits out several timeouts or
 // feeds the throttle. Results are folded in original Feed order.
-func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens map[string]tokensource.Source, otherDomain map[string]tokensource.Source) ([]Check, []NotChecked) {
+func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens map[string]tokensource.Source, otherDomain map[string]tokensource.Source, allowUnknownProtocol bool) ([]Check, []NotChecked) {
 	outcomes := make([]feedProbeOutcome, len(feeds))
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var wg sync.WaitGroup
+	probedCount := 0
 	for position, feed := range feeds {
-		if position >= maxProbedFeeds {
+		if feed.Protocol == ProtocolUnknown && !allowUnknownProtocol {
+			outcomes[position].note = &NotChecked{
+				Check:  "live_token_check",
+				Reason: fmt.Sprintf("Feed %s was not probed because its Artifact Protocol could not be determined from workflow configuration alone; pass --feed %s to probe it.", feed.Slug(), feed.Slug()),
+			}
+			continue
+		}
+		if probedCount >= maxProbedFeeds {
 			outcomes[position].note = &NotChecked{Check: "live_token_check", Reason: fmt.Sprintf("Feed %s was not probed; at most %d Feeds are probed per run. Pass --feed to choose.", feed.Slug(), maxProbedFeeds)}
 			continue
 		}
@@ -451,6 +723,7 @@ func probeFeeds(ctx context.Context, prober Prober, feeds []FeedReport, tokens m
 			}
 			continue
 		}
+		probedCount++
 		outcomes[position].probed = true
 		outcomes[position].source = source
 		wg.Add(1)
