@@ -31,6 +31,7 @@ func TestRenderWritesScopedNpmrcAndCleansUpOnExit(t *testing.T) {
 		"PACKAGEMAZE_NPM_TOKEN='pm_test_npm_token-1'",
 		"PACKAGEMAZE_NPM_FEED_URL='https://pkg.packagemaze.com/acme/npm/'",
 		"PACKAGEMAZE_NPM_AUTH_PATH='pkg.packagemaze.com/acme/npm'",
+		"replace-registry-host=npmjs",
 		"export NPM_CONFIG_USERCONFIG=",
 		"export COREPACK_NPM_REGISTRY=",
 		"unset PACKAGEMAZE_NPM_TOKEN",
@@ -39,6 +40,9 @@ func TestRenderWritesScopedNpmrcAndCleansUpOnExit(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
 		}
+	}
+	if strings.Contains(script, "replace-registry-host=always") {
+		t.Fatalf("script must not emit replace-registry-host=always:\n%s", script)
 	}
 
 	if runtime.GOOS == "windows" {
@@ -63,11 +67,14 @@ cat "$NPM_CONFIG_USERCONFIG"
 		"COREPACK=https://pkg.packagemaze.com/acme/npm/",
 		"TOKEN_LEFT=\n",
 		"registry=https://pkg.packagemaze.com/acme/npm/",
-		"replace-registry-host=always",
+		"replace-registry-host=npmjs",
 		"//pkg.packagemaze.com/acme/npm/:_authToken=pm_test_npm_token-1",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("shell execution output missing %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "replace-registry-host=always") {
+		t.Fatalf("rendered npmrc must not set replace-registry-host=always:\n%s", text)
 	}
 }

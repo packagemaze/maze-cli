@@ -86,7 +86,10 @@ func TestAuthDockerBundleCreatesNPMBundleAndNeverPrintsToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read secret file: %v", err)
 	}
-	if !strings.Contains(string(content), mintedToken) || !strings.Contains(string(content), "NPM_CONFIG_USERCONFIG") {
+	if !strings.Contains(string(content), mintedToken) ||
+		!strings.Contains(string(content), "NPM_CONFIG_USERCONFIG") ||
+		!strings.Contains(string(content), "replace-registry-host=npmjs") ||
+		strings.Contains(string(content), "replace-registry-host=always") {
 		t.Fatalf("unexpected bundle script:\n%s", string(content))
 	}
 }
