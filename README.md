@@ -348,10 +348,14 @@ maze auth exec --feed <organization>/<feed> --purpose install -- mix deps.get
 maze auth exec --feed <organization>/<feed> --purpose install -- rebar3 compile
 ```
 
-It first reads the Feed's public key from `<Feed URL>/public_key` with the
-Token, following no redirect, and stops if the answer is not an RSA public
-key. Both clients then check the registry files of `hexpm` against that key in
-place of Hex.pm's keys. The variables it sets are:
+It first obtains the Feed's RSA public key from `<Feed URL>/public_key` with
+the Token (following no redirect, and stopping if the answer is not an RSA
+public key), caching it per Feed under your user cache directory
+(`packagemaze/hex/<feed-hash>/public_key.pem`) for up to 24 hours. If a command
+fails after using a cached key and the Feed's key has changed, `maze` refreshes
+the cached key and retries the command once. Both clients check the registry
+files of `hexpm` against that key in place of Hex.pm's keys. The variables it
+sets are:
 
 | Variable | Value |
 | --- | --- |
@@ -361,8 +365,9 @@ place of Hex.pm's keys. The variables it sets are:
 | `HEX_API_KEY` | the Token, for the API |
 | `HEX_UNSAFE_REGISTRY`, `HEX_NO_VERIFY_REPO_ORIGIN` | `0`, which keeps the registry checks on |
 | `HEX_UNSAFE_HTTPS` | `0`, which keeps Mix's check of the server's certificate on |
-| `HEX_HOME` | a private directory whose `hex.config` holds the public key |
-| `REBAR_GLOBAL_CONFIG_DIR`, `REBAR_CACHE_DIR` | the same for Rebar3, which does not read `HEX_HOME` |
+| `HEX_HOME` | a private per-Feed directory under the user cache directory whose `hex.config` holds the public key (never the Token) |
+| `REBAR_GLOBAL_CONFIG_DIR` | an ephemeral private directory whose `.config/rebar3/hex.config` holds the public key (removed on exit) |
+| `REBAR_CACHE_DIR` | a private per-Feed cache directory under the user cache directory |
 
 Settings in `mix.exs`, or for `hexpm` in `rebar.config`, cannot turn those
 checks off for the command. It removes inherited `REBAR_NO_VERIFY_REPO_ORIGIN`,
@@ -373,10 +378,13 @@ check.
 
 Your own `~/.hex` and `~/.cache/rebar3` are neither read nor changed while the
 command runs. From `~/.config/rebar3`, Rebar3 reads only its TLS and proxy
-settings. That keeps Hex.pm packages and Feed packages of the same name apart,
-and it means that the command:
+settings. That keeps Hex.pm packages and Feed packages of the same name apart
+while persisting downloaded packages and registry caches per Feed (falling back
+to an ephemeral directory when the user cache directory is unavailable or for
+`--purpose publish`). It means that the command:
 
-- starts with an empty package cache and downloads every package it needs;
+- reuses its per-Feed Hex and Rebar3 cache across runs without persisting any
+  Token on disk;
 - does not see your Hex.pm login, your organizations, or repositories you added
   with `mix hex.repo add`;
 - does not see settings from your global `hex.config`, such as `cooldown` or
@@ -523,7 +531,7 @@ maze auth exec --feed <organization>/<feed> --purpose install -- ./gradlew build
 
 | Variable | Value |
 | --- | --- |
-| `MAVEN_ARGS` | `-s` with a private `settings.xml`, options that keep Maven's certificate check on, then your own `MAVEN_ARGS` |
+| `MAVEN_ARGS` | `-s` with a private `settings.xml`, options that keep Maven's certificate check on and enable pre-emptive Basic Auth for `packagemaze` over HTTPS, then your own `MAVEN_ARGS` |
 | `MAZE_GRADLE_INIT_SCRIPT` | a private Gradle init script |
 
 In Maven, the Feed is the mirror of every repository, so `pom.xml` needs no

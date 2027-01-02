@@ -54,10 +54,14 @@ func TestSettingsMirrorEveryRepositoryAndReferToTheToken(t *testing.T) {
 	if publish := parsed.Servers[1]; publish.ID != "packagemaze-publish" || publish.Username != "__token__" || publish.Password != "${env.MAZE_PUBLISH_TOKEN}" {
 		t.Errorf("publish server = %+v", publish)
 	}
+	if strings.Contains(Settings("https://pkg.packagemaze.com/acme/jvm"), "httpConfiguration") {
+		t.Error("settings.xml must not contain legacy Maven 3.8 httpConfiguration XML")
+	}
 }
 
 func TestMavenArgsNameTheSettingsFirstAndPinTheCertificateCheck(t *testing.T) {
-	got := MavenArgs("/private/settings.xml", "/private/empty.xml")
+	httpsFeed := parse(t, "https://pkg.packagemaze.com/acme/jvm")
+	got := MavenArgs("/private/settings.xml", "/private/empty.xml", httpsFeed)
 	if !strings.HasPrefix(got, "-s /private/settings.xml -gs /private/empty.xml -Dmaven.project.settings=/private/empty.xml ") {
 		t.Errorf("args = %s", got)
 	}
@@ -68,13 +72,41 @@ func TestMavenArgsNameTheSettingsFirstAndPinTheCertificateCheck(t *testing.T) {
 		"-Daether.transport.https.securityMode.packagemaze=default",
 		"-Dmaven.wagon.http.ssl.insecure=false",
 		"-Dmaven.resolver.transport=auto",
+		"-Daether.connector.http.preemptiveAuth.packagemaze=true",
+		"-Daether.transport.http.preemptiveAuth.packagemaze=true",
 	} {
 		if !strings.Contains(got+" ", " "+pin+" ") {
 			t.Errorf("%s is missing from %s", pin, got)
 		}
 	}
+	// Pre-emptive auth must be scoped strictly to server ID "packagemaze",
+	// never enabled globally or for another repository ID.
+	for _, forbidden := range []string{
+		"-Daether.connector.http.preemptiveAuth=true",
+		"-Daether.transport.http.preemptiveAuth=true",
+		"-Daether.connector.http.preemptiveAuth.central=true",
+		"-Daether.connector.http.preemptiveAuth.packagemaze-publish=true",
+	} {
+		if strings.Contains(got+" ", " "+forbidden+" ") {
+			t.Errorf("unexpected %s in %s", forbidden, got)
+		}
+	}
 	if err := RefuseInsecure("MAVEN_ARGS", got); err != nil {
 		t.Errorf("the pins themselves are refused: %v", err)
+	}
+}
+
+func TestMavenArgsEnablePreemptiveAuthOnlyOverHTTPS(t *testing.T) {
+	for _, feedURL := range []*url.URL{
+		nil,
+		parse(t, "http://pkg.packagemaze.com/acme/jvm"),
+		parse(t, "http://127.0.0.1:8787/acme/jvm"),
+		parse(t, "http://localhost:8787/acme/jvm"),
+	} {
+		got := MavenArgs("/private/settings.xml", "/private/empty.xml", feedURL)
+		if strings.Contains(got, "preemptiveAuth") {
+			t.Errorf("non-HTTPS feed %v unexpectedly enabled pre-emptive auth: %s", feedURL, got)
+		}
 	}
 }
 

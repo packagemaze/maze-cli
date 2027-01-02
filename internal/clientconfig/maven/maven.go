@@ -96,7 +96,7 @@ func Contributor(invocation Invocation) clientconfig.Contributor {
 		arguments, notices := gradle(invocation, initScript, request.Feeds[0].Reference)
 		notices = append(notices, publishNotice(invocation)...)
 		return clientconfig.Contribution{Arguments: arguments, Notices: notices, Set: []clientconfig.Var{
-			{Name: mavenrepo.MavenArgsEnv, Value: strings.TrimSpace(mavenrepo.MavenArgs(quoted, quotedEmpty) + " " + inherited)},
+			{Name: mavenrepo.MavenArgsEnv, Value: strings.TrimSpace(mavenrepo.MavenArgs(quoted, quotedEmpty, feedURL) + " " + inherited)},
 			{Name: mavenrepo.CoursierRepositoryEnv, Value: repository},
 			{Name: mavenrepo.CoursierCredentialsEnv, Value: fileURL(credentials)},
 			{Name: mavenrepo.CoursierMirrorsEnv, Value: mirrors},

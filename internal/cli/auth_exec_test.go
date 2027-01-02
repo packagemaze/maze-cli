@@ -37,23 +37,30 @@ type childRun struct {
 }
 
 type execHarness struct {
-	t        *testing.T
-	root     string
-	response string
-	failures []func(http.ResponseWriter)
-	clock    *testClock
-	exit     int
-	signal   os.Signal
-	child    *childRun
-	stopped  bool
-	exchange string
-	bodies   []string
+	t          *testing.T
+	root       string
+	cacheDir   string
+	cacheDirFn func() (string, error)
+	response   string
+	failures   []func(http.ResponseWriter)
+	clock      *testClock
+	exit       int
+	signal     os.Signal
+	child      *childRun
+	runs       int
+	stopped    bool
+	exchange   string
+	bodies     []string
 	// feed answers GET requests for a Feed whose URL starts with feedOrigin.
 	feed http.HandlerFunc
 	// signals, when set, is where the command's signals come from.
 	signals chan os.Signal
 	// inspect sees the command's environment while the command runs.
 	inspect func(env map[string]string)
+	// exitCode, when set, overrides h.exit for each command invocation.
+	exitCode func(attempt int, env map[string]string) int
+	// onRun, when set, runs as the child with access to spec (including Stderr).
+	onRun func(attempt int, spec subprocess.Spec, env map[string]string) int
 	// inherited adds to the environment maze itself runs in.
 	inherited []string
 }
@@ -62,14 +69,19 @@ type execHarness struct {
 const feedOrigin = "https://feed-origin.invalid"
 
 func newExecHarness(t *testing.T, response string) *execHarness {
-	return &execHarness{t: t, root: t.TempDir(), response: response, clock: newTestClock()}
+	return &execHarness{t: t, root: t.TempDir(), cacheDir: t.TempDir(), response: response, clock: newTestClock()}
 }
 
 func (h *execHarness) dependencies() execDependencies {
 	filesystem := clientconfig.OSFilesystem()
 	filesystem.MkdirTemp = func(_ string, pattern string) (string, error) { return os.MkdirTemp(h.root, pattern) }
+	cacheDir := h.cacheDirFn
+	if cacheDir == nil {
+		cacheDir = func() (string, error) { return h.cacheDir, nil }
+	}
 	return execDependencies{
 		Filesystem: filesystem,
+		CacheDir:   cacheDir,
 		Environ: func() []string {
 			return append([]string{"PATH=/bin", "npm_config_registry=https://registry.npmjs.org/", "PIP_EXTRA_INDEX_URL=https://pypi.org/simple/"}, h.inherited...)
 		},
@@ -88,6 +100,7 @@ func (h *execHarness) dependencies() execDependencies {
 }
 
 func (h *execHarness) run(spec subprocess.Spec, signals <-chan os.Signal) (int, error) {
+	h.runs++
 	child := &childRun{spec: spec, env: map[string]string{}}
 	for _, entry := range spec.Env {
 		name, value, _ := strings.Cut(entry, "=")
@@ -110,6 +123,12 @@ func (h *execHarness) run(spec subprocess.Spec, signals <-chan os.Signal) (int, 
 	case received := <-signals:
 		return 128 + int(received.(syscall.Signal)), nil
 	default:
+		if h.onRun != nil {
+			return h.onRun(h.runs, spec, child.env), nil
+		}
+		if h.exitCode != nil {
+			return h.exitCode(h.runs, child.env), nil
+		}
 		return h.exit, nil
 	}
 }
@@ -122,9 +141,7 @@ func fileMode(t *testing.T, path string) fs.FileMode {
 	return info.Mode().Perm()
 }
 
-// execute runs maze auth exec against a backend answering with each of
-// h.failures, then h.response.
-func (h *execHarness) execute(args ...string) (string, string, error) {
+func (h *execHarness) newServer() *httptest.Server {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if h.feed != nil && request.Method == http.MethodGet {
@@ -140,7 +157,10 @@ func (h *execHarness) execute(args ...string) (string, string, error) {
 		}
 		_, _ = io.WriteString(writer, strings.ReplaceAll(h.response, feedOrigin, server.URL))
 	}))
-	defer server.Close()
+	return server
+}
+
+func (h *execHarness) executeAgainst(server *httptest.Server, args ...string) (string, string, error) {
 	deps := auth.Dependencies{
 		Env:        mapLookup(map[string]string{"MAZE_OIDC_TOKEN": "platform-identity"}),
 		HTTPClient: server.Client(),
@@ -157,6 +177,14 @@ func (h *execHarness) execute(args ...string) (string, string, error) {
 	root.SetArgs(append([]string{"auth", "exec", "--api-url", server.URL, "--allow-insecure-localhost"}, args...))
 	err := root.Execute()
 	return stdout.String(), stderr.String(), err
+}
+
+// execute runs maze auth exec against a backend answering with each of
+// h.failures, then h.response.
+func (h *execHarness) execute(args ...string) (string, string, error) {
+	server := h.newServer()
+	defer server.Close()
+	return h.executeAgainst(server, args...)
 }
 
 func (h *execHarness) assertWorkspaceRemoved() {

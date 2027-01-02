@@ -155,3 +155,62 @@ func TestAuthDockerBundleCreatesAMavenBundle(t *testing.T) {
 		t.Errorf("stdout = %s\nstderr = %s", &stdout, &stderr)
 	}
 }
+
+func TestAuthExecEnablesPreemptiveBasicAuthOnlyOverHTTPSAndIsolatesOtherRepositories(t *testing.T) {
+	// HTTPS Feed enables scoped pre-emptive Basic Auth for packagemaze only.
+	httpsHarness := newExecHarness(t, mavenFeedResponse)
+	httpsHarness.inspect = func(env map[string]string) {
+		args := env["MAVEN_ARGS"]
+		if !strings.Contains(args, "-Daether.connector.http.preemptiveAuth.packagemaze=true") ||
+			!strings.Contains(args, "-Daether.transport.http.preemptiveAuth.packagemaze=true") {
+			t.Errorf("HTTPS MAVEN_ARGS missing scoped preemptiveAuth: %s", args)
+		}
+		if strings.Contains(args, "-Daether.connector.http.preemptiveAuth=true") ||
+			strings.Contains(args, "-Daether.transport.http.preemptiveAuth=true") {
+			t.Errorf("HTTPS MAVEN_ARGS enabled unscoped preemptiveAuth: %s", args)
+		}
+		settingsPath := strings.Fields(args)[1]
+		settings, err := os.ReadFile(settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Only server ID "packagemaze" receives MAZE_TOKEN; no other repository ID
+		// (such as "central" or a second repository) has credentials or legacy XML.
+		if strings.Count(string(settings), "${env.MAZE_TOKEN}") != 1 ||
+			strings.Contains(string(settings), "<id>central</id>") ||
+			strings.Contains(string(settings), "httpConfiguration") {
+			t.Errorf("unexpected Maven settings.xml:\n%s", settings)
+		}
+		initScript, err := os.ReadFile(env["MAZE_GRADLE_INIT_SCRIPT"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(initScript), "repository.authentication { basic(BasicAuthentication) }") {
+			t.Errorf("HTTPS Gradle init script missing BasicAuthentication:\n%s", initScript)
+		}
+	}
+	if _, stderr, err := httpsHarness.execute("--feed", "acme/jvm", "--purpose", "install", "--", "mvn", "verify"); err != nil {
+		t.Fatalf("HTTPS exec failed: %v\nstderr: %s", err, stderr)
+	}
+	httpsHarness.assertWorkspaceRemoved()
+
+	// Non-HTTPS loopback Feed must never enable pre-emptive Basic Auth.
+	httpResponse := strings.Replace(mavenFeedResponse, "https://pkg.packagemaze.com/acme/jvm", "http://127.0.0.1:8787/acme/jvm", 1)
+	httpHarness := newExecHarness(t, httpResponse)
+	httpHarness.inspect = func(env map[string]string) {
+		if strings.Contains(env["MAVEN_ARGS"], "preemptiveAuth") {
+			t.Errorf("HTTP MAVEN_ARGS unexpectedly enabled preemptiveAuth: %s", env["MAVEN_ARGS"])
+		}
+		initScript, err := os.ReadFile(env["MAZE_GRADLE_INIT_SCRIPT"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(initScript), "BasicAuthentication") {
+			t.Errorf("HTTP Gradle init script unexpectedly enabled BasicAuthentication:\n%s", initScript)
+		}
+	}
+	if _, stderr, err := httpHarness.execute("--feed", "acme/jvm", "--purpose", "install", "--", "gradle", "build"); err != nil {
+		t.Fatalf("HTTP loopback exec failed: %v\nstderr: %s", err, stderr)
+	}
+	httpHarness.assertWorkspaceRemoved()
+}

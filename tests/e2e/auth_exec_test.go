@@ -2,7 +2,11 @@ package e2e
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"io/fs"
@@ -14,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -43,7 +48,11 @@ type execChildReport struct {
 
 func runExecChild(mode string) int {
 	report := execChildReport{Env: map[string]string{}}
-	for _, name := range []string{"MAZE_TOKEN", "NPM_CONFIG_USERCONFIG", "YARN_NPM_AUTH_TOKEN", "COREPACK_NPM_REGISTRY", "PIP_INDEX_URL", "UV_DEFAULT_INDEX", "PIP_EXTRA_INDEX_URL"} {
+	for _, name := range []string{
+		"MAZE_TOKEN", "NPM_CONFIG_USERCONFIG", "YARN_NPM_AUTH_TOKEN", "COREPACK_NPM_REGISTRY",
+		"PIP_INDEX_URL", "UV_DEFAULT_INDEX", "PIP_EXTRA_INDEX_URL",
+		"HEX_HOME", "REBAR_GLOBAL_CONFIG_DIR", "REBAR_CACHE_DIR", "HEX_REPOS_KEY",
+	} {
 		if value, ok := os.LookupEnv(name); ok {
 			report.Env[name] = value
 		}
@@ -202,5 +211,130 @@ func TestAuthExecRemovesItsConfigurationWhenSignalled(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Dir(child.Env["NPM_CONFIG_USERCONFIG"])); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("private configuration was not removed: %v", err)
+	}
+}
+
+func TestAuthExecPersistsHexCacheAndNeverWritesCanaryToken(t *testing.T) {
+	t.Parallel()
+	const canaryToken = "maze_ci_hex_e2e_canary_8b1e4d9a"
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+
+	var keyFetches atomic.Int64
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodGet && request.URL.Path == "/acme/hex/public_key" {
+			if request.Header.Get("Authorization") != "Bearer "+canaryToken {
+				writer.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			keyFetches.Add(1)
+			_, _ = io.WriteString(writer, pubPEM)
+			return
+		}
+		_, _ = io.Copy(io.Discard, request.Body)
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"artifact_protocol":"hex","build_number":7,"expires_at":"2030-01-01T00:00:00Z","feed":"acme/hex","feed_base_url":"`+server.URL+`/acme/hex","purpose":"install","scopes":["read"],"token":"`+canaryToken+`","token_type":"Bearer"}`)
+	}))
+	defer server.Close()
+
+	binary := buildMazeBinary(t)
+	cacheRoot := t.TempDir()
+	// Ensure macOS os.UserCacheDir ($HOME/Library/Caches) has a writable base.
+	if err := os.MkdirAll(filepath.Join(cacheRoot, "Library", "Caches"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	runOnce := func(reportName string) execChildReport {
+		report := filepath.Join(t.TempDir(), reportName)
+		cmd := exec.Command(binary, "auth", "exec",
+			"--api-url", server.URL+"/v1", "--allow-insecure-localhost", "--provider", "oidc",
+			"--feed", "acme/hex", "--purpose", "install",
+			"--", os.Args[0], "-test.run=^$")
+		for _, entry := range os.Environ() {
+			name, _, _ := strings.Cut(entry, "=")
+			upper := strings.ToUpper(name)
+			if upper == "GITHUB_ACTIONS" || upper == "CIRCLECI" || strings.HasPrefix(upper, "MAZE_") ||
+				upper == "XDG_CACHE_HOME" || upper == "LOCALAPPDATA" || upper == "HOME" {
+				continue
+			}
+			cmd.Env = append(cmd.Env, entry)
+		}
+		cmd.Env = append(cmd.Env,
+			"HOME="+cacheRoot,
+			"XDG_CACHE_HOME="+cacheRoot,
+			"LOCALAPPDATA="+cacheRoot,
+			"MAZE_OIDC_TOKEN=platform-identity-token",
+			execChildModeEnv+"=report",
+			execChildReportEnv+"="+report,
+			execChildExitEnv+"=0",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("maze auth exec failed: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stdout.String()+stderr.String(), canaryToken) {
+			t.Fatalf("canary Token leaked to stdout/stderr")
+		}
+		return readExecChildReport(t, report)
+	}
+
+	first := runOnce("run1.json")
+	if keyFetches.Load() != 1 {
+		t.Fatalf("run 1 key fetches = %d, want 1", keyFetches.Load())
+	}
+	if first.Env["HEX_REPOS_KEY"] != canaryToken {
+		t.Fatalf("HEX_REPOS_KEY was not set to canary Token")
+	}
+	if _, err := os.Stat(first.Env["REBAR_GLOBAL_CONFIG_DIR"]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("ephemeral REBAR_GLOBAL_CONFIG_DIR was not removed: %v", err)
+	}
+	if _, err := os.Stat(first.Env["HEX_HOME"]); err != nil {
+		t.Fatalf("persistent HEX_HOME missing after exit: %v", err)
+	}
+	if _, err := os.Stat(first.Env["REBAR_CACHE_DIR"]); err != nil {
+		t.Fatalf("persistent REBAR_CACHE_DIR missing after exit: %v", err)
+	}
+
+	second := runOnce("run2.json")
+	if keyFetches.Load() != 1 {
+		t.Fatalf("run 2 key fetches = %d, want 1 (cached public_key.pem)", keyFetches.Load())
+	}
+	if second.Env["HEX_HOME"] != first.Env["HEX_HOME"] || second.Env["REBAR_CACHE_DIR"] != first.Env["REBAR_CACHE_DIR"] {
+		t.Fatalf("run 2 did not reuse persistent cache dirs: first=%v second=%v", first.Env, second.Env)
+	}
+	if second.Env["REBAR_GLOBAL_CONFIG_DIR"] == first.Env["REBAR_GLOBAL_CONFIG_DIR"] {
+		t.Fatalf("REBAR_GLOBAL_CONFIG_DIR was not isolated per run")
+	}
+
+	// Scan every byte of every file under the persistent cache root for the canary Token.
+	var scanned int
+	err = filepath.WalkDir(cacheRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return walkErr
+		}
+		scanned++
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(data, []byte(canaryToken)) {
+			t.Errorf("canary Token persisted in %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scanned < 2 {
+		t.Fatalf("expected at least public_key.pem and hex.config under cache root, scanned %d file(s)", scanned)
 	}
 }

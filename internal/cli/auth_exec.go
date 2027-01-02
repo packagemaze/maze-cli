@@ -11,6 +11,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -28,9 +30,9 @@ import (
 
 // packageClientContributors is the composition root's choice of package-client
 // configuration for each supported Artifact Protocol.
-func packageClientContributors(hexPublicKey hexrepo.PublicKeySource, invocation maven.Invocation) clientconfig.Registry {
+func packageClientContributors(hexPublicKey hexrepo.PublicKeySource, hexCache *hexrepo.Cache, invocation maven.Invocation) clientconfig.Registry {
 	return clientconfig.Registry{
-		"hex":   hex.Contributor(hexPublicKey),
+		"hex":   hex.Contributor(hexPublicKey, hexCache),
 		"maven": maven.Contributor(invocation),
 		"npm":   npm.Contribute,
 		"nuget": nuget.Contribute,
@@ -71,6 +73,8 @@ type execDependencies struct {
 	MavenVersion func(command string) string
 	// FileExists looks in the working directory; it may be nil.
 	FileExists func(name string) bool
+	// CacheDir returns the user cache directory; defaults to os.UserCacheDir.
+	CacheDir func() (string, error)
 }
 
 func defaultExecDependencies() execDependencies {
@@ -81,6 +85,7 @@ func defaultExecDependencies() execDependencies {
 		Environ:      os.Environ,
 		MavenVersion: maven.InstalledVersion,
 		FileExists:   fileExists,
+		CacheDir:     os.UserCacheDir,
 	}
 }
 
@@ -101,7 +106,7 @@ func newAuthExecCommand(deps auth.Dependencies, execDeps execDependencies) *cobr
 		Long: "Exchange the job's identity token for a PackageMaze Token exactly as exchange-oidc does, then run the command with temporary package-client configuration for each Feed the Token was granted for, and remove it when the command ends.\n\n" +
 			"npm Feeds: a private npm user config (NPM_CONFIG_USERCONFIG, read by npm and pnpm) with the first Feed as the registry and a Feed-URL-scoped credential for each, plus Corepack's registry and token variables for the first Feed (Yarn Berry reads MAZE_TOKEN from the project's .yarnrc.yml). " +
 			"PyPI Feeds: PIP_INDEX_URL and UV_DEFAULT_INDEX for the first Feed, PIP_EXTRA_INDEX_URL and UV_INDEX for the others. " +
-			"One Hex Feed: private Hex and Rebar3 configuration (HEX_HOME, REBAR_GLOBAL_CONFIG_DIR, REBAR_CACHE_DIR) with the Feed's public key, and the Feed in place of hexpm. " +
+			"One Hex Feed: private Hex and Rebar3 configuration with a persistent per-Feed package cache (HEX_HOME, REBAR_CACHE_DIR), an ephemeral Rebar3 config directory (REBAR_GLOBAL_CONFIG_DIR), a cached Feed public key (refreshed every 24 hours or if the Feed key changes), and the Feed in place of hexpm. " +
 			"NuGet Feeds: a private NuGet.Config with the Feeds as the only package sources, which every MSBuild restore reads through RestoreConfigFile, plus NuGetPackageSourceCredentials_packagemaze; an inherited NUGET_API_KEY is removed. " +
 			"One Maven Feed: private Maven settings, named in MAVEN_ARGS, with the Feed as the mirror of every repository (Maven 3.9 or later), COURSIER_REPOSITORIES, COURSIER_CREDENTIALS and COURSIER_MIRRORS for Coursier, SBT_OPTS and SBT_CREDENTIALS for sbt, and an init script that maze adds to a gradle or gradlew command and names in MAZE_GRADLE_INIT_SCRIPT. The Token is in MAZE_TOKEN.\n\n" +
 			"The Token is never printed or passed as an argument. No file holds it except the private credentials files for Coursier and sbt, for a Maven Feed. maze exits with the command's exit status.",
@@ -164,51 +169,183 @@ func runAuthExec(cmd *cobra.Command, config auth.Config, deps auth.Dependencies,
 	}
 	signals, stopSignals := execDeps.Signals()
 	defer stopSignals()
-	workspace, err := clientconfig.NewWorkspace(execDeps.Filesystem)
-	if err != nil {
-		return fmt.Errorf("create private package-client configuration: %w", err)
-	}
-	defer removeWorkspace(workspace, cmd.ErrOrStderr())
-	hexPublicKey := func(reference string, feedURL *url.URL, token string) (string, error) {
+
+	hexCache := &hexrepo.Cache{BaseDir: execDeps.CacheDir, Now: deps.Now}
+	fetchHexKey := func(reference string, feedURL *url.URL, token string) (string, error) {
 		fetching, fetched := untilSignal(cmd.Context(), signals)
 		key, err := feedPublicKey(fetching, deps, resolved)(reference, feedURL, token)
 		return key, errors.Join(fetched(), err)
 	}
+	var (
+		cachedHexFeed clientconfig.Feed
+		cachedHexKey  string
+		hexFromCache  bool
+	)
+	hexPublicKey := fetchHexKey
+	if resolved.Purpose != "publish" {
+		hexPublicKey = hexCache.CachedPublicKey(fetchHexKey, func(feedURL *url.URL, key string, fromCache bool) {
+			if !fromCache {
+				return
+			}
+			for _, feed := range feeds {
+				if feed.ArtifactProtocol == "hex" && feed.BaseURL.String() == feedURL.String() {
+					cachedHexFeed = feed
+					cachedHexKey = key
+					hexFromCache = true
+					break
+				}
+			}
+		})
+	}
+
 	inherited := execDeps.Environ()
-	contributors := packageClientContributors(hexPublicKey, maven.Invocation{
+	mavenInvocation := maven.Invocation{
 		Command:      argv,
 		Purpose:      resolved.Purpose,
 		LookupEnv:    func(name string) (string, bool) { return lookupEntry(inherited, name) },
 		MavenVersion: execDeps.MavenVersion,
 		FileExists:   execDeps.FileExists,
-	})
-	contribution, err := clientconfig.Configure(feeds, result.Token, contributors, workspace)
+	}
+	var sigSniffer *hexSignatureSniffer
+	wrapStderr := func(dst io.Writer) io.Writer {
+		if !hexFromCache {
+			return dst
+		}
+		sigSniffer = &hexSignatureSniffer{dst: dst}
+		return sigSniffer
+	}
+	code, err := configureAndRun(cmd, result, resolved, feeds, inherited, execDeps, hexPublicKey, hexCache, mavenInvocation, argv, signals, wrapStderr, true)
 	if err != nil {
 		return err
 	}
-	childContribution := contribution
-	childContribution.Clear = append(append([]string(nil), contribution.Clear...), consumedIdentityTokenEnvNames(resolved)...)
-	if resolved.Verbose {
-		describeExec(cmd.ErrOrStderr(), providerDiagnostic(resolved, result.Provider), feeds, childContribution)
+	signatureError := sigSniffer != nil && sigSniffer.Matched()
+	if code == 0 && !signatureError {
+		return nil
 	}
-	for _, notice := range contribution.Notices {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "maze auth exec: %s\n", notice)
-	}
-	code, err := execDeps.Run(subprocess.Spec{
-		Path:   argv[0],
-		Args:   append(slices.Clone(contribution.Arguments), argv[1:]...),
-		Env:    clientconfig.Environ(inherited, childContribution),
-		Stdin:  cmd.InOrStdin(),
-		Stdout: cmd.OutOrStdout(),
-		Stderr: cmd.ErrOrStderr(),
-	}, signals)
-	if err != nil {
-		return err
+	// If the command failed (or Hex fell back to a stale cache after a
+	// signature failure) while using a cached Hex public key (for example after
+	// a Feed was recreated with a new RSA key within the 24h TTL), fetch the
+	// live public key once. Retry the command only if the key changed.
+	if hexFromCache && !isSignaledExit(code) {
+		freshKey, fetchErr := fetchHexKey(cachedHexFeed.Reference, cachedHexFeed.BaseURL, result.Token)
+		if fetchErr == nil && freshKey != "" && freshKey != cachedHexKey {
+			_ = hexCache.WritePublicKey(cachedHexFeed.BaseURL, freshKey)
+			hexCache.InvalidateRegistryCache(cachedHexFeed.BaseURL)
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "maze auth exec: public key for Feed %s changed; refreshed cache and retrying command\n", cachedHexFeed.Reference)
+			fixedKey := func(string, *url.URL, string) (string, error) { return freshKey, nil }
+			retryCode, retryErr := configureAndRun(cmd, result, resolved, feeds, inherited, execDeps, fixedKey, hexCache, mavenInvocation, argv, signals, nil, false)
+			if retryErr != nil {
+				return retryErr
+			}
+			if retryCode != 0 {
+				return &ExitError{Code: retryCode}
+			}
+			return nil
+		}
 	}
 	if code != 0 {
 		return &ExitError{Code: code}
 	}
 	return nil
+}
+
+func configureAndRun(
+	cmd *cobra.Command,
+	result output.Result,
+	resolved auth.ResolvedConfig,
+	feeds []clientconfig.Feed,
+	inherited []string,
+	execDeps execDependencies,
+	hexPublicKey hexrepo.PublicKeySource,
+	hexCache *hexrepo.Cache,
+	mavenInvocation maven.Invocation,
+	argv []string,
+	signals <-chan os.Signal,
+	wrapStderr func(io.Writer) io.Writer,
+	emitDiagnostics bool,
+) (int, error) {
+	workspace, err := clientconfig.NewWorkspace(execDeps.Filesystem)
+	if err != nil {
+		return 0, fmt.Errorf("create private package-client configuration: %w", err)
+	}
+	defer removeWorkspace(workspace, cmd.ErrOrStderr())
+	contributors := packageClientContributors(hexPublicKey, hexCache, mavenInvocation)
+	contribution, err := clientconfig.Configure(feeds, result.Token, contributors, workspace)
+	if err != nil {
+		return 0, err
+	}
+	childContribution := contribution
+	childContribution.Clear = append(append([]string(nil), contribution.Clear...), consumedIdentityTokenEnvNames(resolved)...)
+	if emitDiagnostics {
+		if resolved.Verbose {
+			describeExec(cmd.ErrOrStderr(), providerDiagnostic(resolved, result.Provider), feeds, childContribution)
+		}
+		for _, notice := range contribution.Notices {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "maze auth exec: %s\n", notice)
+		}
+	}
+	stderr := cmd.ErrOrStderr()
+	if wrapStderr != nil {
+		stderr = wrapStderr(stderr)
+	}
+	return execDeps.Run(subprocess.Spec{
+		Path:   argv[0],
+		Args:   append(slices.Clone(contribution.Arguments), argv[1:]...),
+		Env:    clientconfig.Environ(inherited, childContribution),
+		Stdin:  cmd.InOrStdin(),
+		Stdout: cmd.OutOrStdout(),
+		Stderr: stderr,
+	}, signals)
+}
+
+func isSignaledExit(code int) bool {
+	return code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM) || code == 128+int(syscall.SIGHUP)
+}
+
+const signatureSniffWindow = 512
+
+var hexSignatureErrorMarkers = []string{
+	"signature verification failed",
+	"untrusted_signature",
+	"bad_signature",
+}
+
+// hexSignatureSniffer streams stderr through to dst while scanning a bounded
+// window for Hex/Rebar3 registry signature-verification failures.
+type hexSignatureSniffer struct {
+	mu      sync.Mutex
+	dst     io.Writer
+	tail    string
+	matched bool
+}
+
+func (s *hexSignatureSniffer) Write(p []byte) (int, error) {
+	n, err := s.dst.Write(p)
+	s.mu.Lock()
+	if !s.matched && n > 0 {
+		combined := s.tail + strings.ToLower(string(p[:n]))
+		for _, marker := range hexSignatureErrorMarkers {
+			if strings.Contains(combined, marker) {
+				s.matched = true
+				s.tail = ""
+				break
+			}
+		}
+		if !s.matched {
+			if len(combined) > signatureSniffWindow {
+				combined = combined[len(combined)-signatureSniffWindow:]
+			}
+			s.tail = combined
+		}
+	}
+	s.mu.Unlock()
+	return n, err
+}
+
+func (s *hexSignatureSniffer) Matched() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.matched
 }
 
 // lookupEntry reads a variable from NAME=value entries. Names compare without

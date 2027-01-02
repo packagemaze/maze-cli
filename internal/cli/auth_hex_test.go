@@ -7,7 +7,9 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,8 +18,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/packagemaze/maze-cli/internal/auth"
+	"github.com/packagemaze/maze-cli/internal/subprocess"
 )
 
 const hexFeedResponse = `{"artifact_protocol":"hex","build_number":7,"build_url":"https://www.packagemaze.com/acme/builds/7","expires_at":"2026-11-10T10:00:00Z","feed":"acme/hex","feed_base_url":"` + feedOrigin + `/acme/hex","purpose":"install","scopes":["read"],"token":"` + execToken + `","token_type":"Bearer"}`
@@ -221,4 +225,278 @@ func TestAuthExecKeepsAnOlderRebar3OnTheFeedForEveryPurpose(t *testing.T) {
 			t.Fatalf("%s: err = %v\nstderr: %s", purpose, err, stderr)
 		}
 	}
+}
+
+func TestAuthExecPersistsPerFeedHexAndRebar3CacheAndCachesPublicKeyFor24Hours(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	key := hexFeedKey(t)
+	var keyFetches int
+	h.feed = func(writer http.ResponseWriter, request *http.Request) {
+		keyFetches++
+		serveHexKey(key)(writer, request)
+	}
+	server := h.newServer()
+	defer server.Close()
+
+	var firstHexHome, firstRebarCache, firstRebarConfig string
+	h.inspect = func(env map[string]string) {
+		firstHexHome = env["HEX_HOME"]
+		firstRebarCache = env["REBAR_CACHE_DIR"]
+		firstRebarConfig = env["REBAR_GLOBAL_CONFIG_DIR"]
+		// Simulate Hex and Rebar3 writing cached packages under their persistent cache dirs.
+		if err := os.WriteFile(filepath.Join(firstHexHome, "cached-tarball.tar"), []byte("hex-pkg"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(firstRebarCache, "cached-rebar.tar"), []byte("rebar-pkg"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("run 1: err = %v\nstderr: %s", err, stderr)
+	}
+	if keyFetches != 1 {
+		t.Fatalf("run 1 key fetches = %d, want 1", keyFetches)
+	}
+	if !strings.HasPrefix(firstHexHome, filepath.Join(h.cacheDir, "packagemaze", "hex")) ||
+		!strings.HasPrefix(firstRebarCache, filepath.Join(h.cacheDir, "packagemaze", "hex")) {
+		t.Fatalf("cache dirs not under UserCacheDir: HEX_HOME=%q REBAR_CACHE_DIR=%q", firstHexHome, firstRebarCache)
+	}
+	if !strings.HasPrefix(firstRebarConfig, h.root) {
+		t.Fatalf("REBAR_GLOBAL_CONFIG_DIR = %q, want ephemeral workspace under %q", firstRebarConfig, h.root)
+	}
+	h.assertWorkspaceRemoved()
+
+	// Run 2 within 24h: zero /public_key fetches, reuses exact same persistent caches, new ephemeral Rebar3 config.
+	h.clock.now = h.clock.now.Add(23 * time.Hour)
+	h.inspect = func(env map[string]string) {
+		if env["HEX_HOME"] != firstHexHome || env["REBAR_CACHE_DIR"] != firstRebarCache {
+			t.Errorf("run 2 cache dirs changed: HEX_HOME=%q REBAR_CACHE_DIR=%q", env["HEX_HOME"], env["REBAR_CACHE_DIR"])
+		}
+		if env["REBAR_GLOBAL_CONFIG_DIR"] == firstRebarConfig || !strings.HasPrefix(env["REBAR_GLOBAL_CONFIG_DIR"], h.root) {
+			t.Errorf("run 2 REBAR_GLOBAL_CONFIG_DIR = %q", env["REBAR_GLOBAL_CONFIG_DIR"])
+		}
+		if _, err := os.Stat(filepath.Join(env["HEX_HOME"], "cached-tarball.tar")); err != nil {
+			t.Errorf("Hex cached tarball did not persist: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(env["REBAR_CACHE_DIR"], "cached-rebar.tar")); err != nil {
+			t.Errorf("Rebar3 cached tarball did not persist: %v", err)
+		}
+	}
+	if _, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("run 2: err = %v\nstderr: %s", err, stderr)
+	}
+	if keyFetches != 1 {
+		t.Fatalf("run 2 key fetches = %d, want 1 (cache hit)", keyFetches)
+	}
+	h.assertWorkspaceRemoved()
+
+	// Run 3 after 24h TTL expiry re-fetches /public_key.
+	h.clock.now = h.clock.now.Add(time.Hour)
+	h.inspect = nil
+	if _, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("run 3: err = %v\nstderr: %s", err, stderr)
+	}
+	if keyFetches != 2 {
+		t.Fatalf("run 3 key fetches = %d, want 2 (TTL expired)", keyFetches)
+	}
+	h.assertWorkspaceRemoved()
+
+	// Verify zero occurrences of the Token anywhere under the persistent cache directory.
+	err := filepath.WalkDir(h.cacheDir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return walkErr
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(data), execToken) {
+			t.Errorf("canary Token persisted in %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAuthExecSelfHealsStaleCachedHexPublicKeyOnRecreatedFeed(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	keyA := hexFeedKey(t)
+	keyB := hexFeedKey(t)
+	currentKey := keyA
+	var keyFetches int
+	h.feed = func(writer http.ResponseWriter, request *http.Request) {
+		keyFetches++
+		serveHexKey(currentKey)(writer, request)
+	}
+	server := h.newServer()
+	defer server.Close()
+
+	// Run 1 caches keyA and seeds stale Hex/Rebar3 registry index files.
+	var hexHome, rebarCache string
+	h.inspect = func(env map[string]string) {
+		hexHome = env["HEX_HOME"]
+		rebarCache = env["REBAR_CACHE_DIR"]
+		for _, path := range []string{
+			filepath.Join(hexHome, "cache.ets"),
+			filepath.Join(rebarCache, "hex", "hexpm", "packages.idx"),
+		} {
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("old-feed-index"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("run 1: err = %v\nstderr: %s", err, stderr)
+	}
+	if keyFetches != 1 {
+		t.Fatalf("run 1 key fetches = %d, want 1", keyFetches)
+	}
+
+	// Simulate Feed deletion & recreation with keyB within the 24h cache window.
+	currentKey = keyB
+	h.clock.now = h.clock.now.Add(time.Hour)
+	h.runs = 0
+	h.inspect = nil
+	escapedB := strings.ReplaceAll(keyB, "\n", `\n`)
+	h.exitCode = func(attempt int, env map[string]string) int {
+		hexCfg, err := os.ReadFile(filepath.Join(env["HEX_HOME"], "hex.config"))
+		if err != nil {
+			t.Fatalf("attempt %d: read hex.config: %v", attempt, err)
+		}
+		rebarCfg, err := os.ReadFile(filepath.Join(env["REBAR_GLOBAL_CONFIG_DIR"], ".config", "rebar3", "hex.config"))
+		if err != nil {
+			t.Fatalf("attempt %d: read rebar hex.config: %v", attempt, err)
+		}
+		if strings.Contains(string(hexCfg), escapedB) && strings.Contains(string(rebarCfg), escapedB) {
+			// Stale registry indexes must be cleared before retry.
+			for _, path := range []string{
+				filepath.Join(hexHome, "cache.ets"),
+				filepath.Join(rebarCache, "hex", "hexpm", "packages.idx"),
+			} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("stale registry index %s still present on retry", path)
+				}
+			}
+			return 0
+		}
+		// Simulate signature verification failure with stale cached keyA.
+		return 1
+	}
+	_, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get")
+	if err != nil {
+		t.Fatalf("recreated feed run failed: err = %v\nstderr: %s", err, stderr)
+	}
+	if h.runs != 2 || keyFetches != 2 {
+		t.Fatalf("runs = %d (want 2), keyFetches = %d (want 2)", h.runs, keyFetches)
+	}
+	if !strings.Contains(stderr, "public key for Feed acme/hex changed; refreshed cache and retrying command") || strings.Contains(stderr, execToken) {
+		t.Errorf("stderr = %q", stderr)
+	}
+	h.assertWorkspaceRemoved()
+
+	// Subsequent run uses the refreshed cached keyB with zero extra fetches.
+	h.runs = 0
+	if _, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("post-refresh run failed: err = %v\nstderr: %s", err, stderr)
+	}
+	if h.runs != 1 || keyFetches != 2 {
+		t.Fatalf("post-refresh runs = %d (want 1), keyFetches = %d (want 2)", h.runs, keyFetches)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthExecDoesNotRetryCachedHexRunWhenPublicKeyIsUnchanged(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	key := hexFeedKey(t)
+	var keyFetches int
+	h.feed = func(writer http.ResponseWriter, request *http.Request) {
+		keyFetches++
+		serveHexKey(key)(writer, request)
+	}
+	server := h.newServer()
+	defer server.Close()
+
+	// Warm cache.
+	if _, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("warm run: err = %v\nstderr: %s", err, stderr)
+	}
+	// Cached run fails for an unrelated reason (exit 4) while server key is unchanged.
+	h.runs = 0
+	h.exit = 4
+	_, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get")
+	var exitErr *ExitError
+	if !errors.As(err, &exitErr) || exitErr.Code != 4 {
+		t.Fatalf("err = %v, want ExitError(4)\nstderr: %s", err, stderr)
+	}
+	if h.runs != 1 || keyFetches != 2 {
+		t.Fatalf("runs = %d (want 1, no retry), keyFetches = %d (want 2)", h.runs, keyFetches)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthExecHexFallsBackToEphemeralDirsWhenCacheDirFails(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	h.cacheDirFn = func() (string, error) { return "", errors.New("no cache dir") }
+	h.feed = serveHexKey(hexFeedKey(t))
+	h.inspect = func(env map[string]string) {
+		for _, name := range []string{"HEX_HOME", "REBAR_GLOBAL_CONFIG_DIR", "REBAR_CACHE_DIR"} {
+			if !strings.HasPrefix(env[name], h.root) {
+				t.Errorf("%s = %q, want fallback under ephemeral %q", name, env[name], h.root)
+			}
+		}
+	}
+	if _, stderr, err := h.execute("--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("err = %v\nstderr: %s", err, stderr)
+	}
+	h.assertWorkspaceRemoved()
+}
+
+func TestAuthExecSelfHealsHexSignatureWarningEvenOnExitZero(t *testing.T) {
+	h := newExecHarness(t, hexFeedResponse)
+	keyA := hexFeedKey(t)
+	keyB := hexFeedKey(t)
+	currentKey := keyA
+	var keyFetches int
+	h.feed = func(writer http.ResponseWriter, request *http.Request) {
+		keyFetches++
+		serveHexKey(currentKey)(writer, request)
+	}
+	server := h.newServer()
+	defer server.Close()
+
+	// Warm cache with keyA.
+	if _, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get"); err != nil {
+		t.Fatalf("warm run: err = %v\nstderr: %s", err, stderr)
+	}
+
+	// Rotate Feed to keyB; simulate Hex falling back to stale cache and exiting 0
+	// after printing a signature verification failure to stderr (chunked across writes).
+	currentKey = keyB
+	h.runs = 0
+	escapedB := strings.ReplaceAll(keyB, "\n", `\n`)
+	h.onRun = func(attempt int, spec subprocess.Spec, env map[string]string) int {
+		if attempt == 1 {
+			_, _ = io.WriteString(spec.Stderr, "Could not verify authenticity of fetched registry file because signature ")
+			_, _ = io.WriteString(spec.Stderr, "verification failed.\n")
+			return 0
+		}
+		hexCfg, err := os.ReadFile(filepath.Join(env["HEX_HOME"], "hex.config"))
+		if err != nil || !strings.Contains(string(hexCfg), escapedB) {
+			t.Errorf("retry did not update hex.config to keyB: err=%v cfg=%s", err, hexCfg)
+		}
+		return 0
+	}
+	_, stderr, err := h.executeAgainst(server, "--feed", "acme/hex", "--purpose", "install", "--", "mix", "deps.get")
+	if err != nil {
+		t.Fatalf("err = %v\nstderr: %s", err, stderr)
+	}
+	if h.runs != 2 || keyFetches != 2 || !strings.Contains(stderr, "public key for Feed acme/hex changed; refreshed cache and retrying command") {
+		t.Fatalf("runs=%d keyFetches=%d stderr=%q", h.runs, keyFetches, stderr)
+	}
+	h.assertWorkspaceRemoved()
 }

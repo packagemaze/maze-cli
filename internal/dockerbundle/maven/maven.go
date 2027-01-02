@@ -57,7 +57,7 @@ esac
 	}
 	b.WriteString(")\n")
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.TokenEnv, dockerbundle.ShellQuote(req.Token))
-	fmt.Fprintf(&b, "export %s=\"%s${MAVEN_ARGS:+ $MAVEN_ARGS}\"\n", mavenrepo.MavenArgsEnv, mavenrepo.MavenArgs("$"+configDirVar+"/"+mavenrepo.SettingsFile, "$"+configDirVar+"/"+mavenrepo.EmptySettingsFile))
+	fmt.Fprintf(&b, "export %s=\"%s${MAVEN_ARGS:+ $MAVEN_ARGS}\"\n", mavenrepo.MavenArgsEnv, mavenrepo.MavenArgs("$"+configDirVar+"/"+mavenrepo.SettingsFile, "$"+configDirVar+"/"+mavenrepo.EmptySettingsFile, req.Feed.BaseURL))
 	fmt.Fprintf(&b, "export %s=%s\n", mavenrepo.CoursierRepositoryEnv, dockerbundle.ShellQuote(repository))
 	// Coursier also takes file:, but reads that as a URL: a directory with a
 	// blank or a % in its name would need escaping, which a path does not.
