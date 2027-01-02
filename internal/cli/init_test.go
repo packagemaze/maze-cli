@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/packagemaze/maze-cli/internal/auth"
-	"github.com/packagemaze/maze-cli/internal/doctor"
 	"github.com/packagemaze/maze-cli/internal/initcmd"
 	"github.com/packagemaze/maze-cli/internal/login"
 	publishcmd "github.com/packagemaze/maze-cli/internal/publish"
@@ -34,7 +33,6 @@ func TestInitCommandSignedInTextAndJSON(t *testing.T) {
 		cmd := NewRootCommandWithAllDependencies(
 			auth.Dependencies{Env: func(string) (string, bool) { return "", false }},
 			publishcmd.DefaultDependencies(),
-			doctor.Dependencies{},
 			initcmd.Dependencies{RunLogin: mockLogin},
 		)
 		cmd.SetOut(&stdout)
@@ -57,7 +55,6 @@ func TestInitCommandSignedInTextAndJSON(t *testing.T) {
 		cmd := NewRootCommandWithAllDependencies(
 			auth.Dependencies{Env: func(string) (string, bool) { return "", false }},
 			publishcmd.DefaultDependencies(),
-			doctor.Dependencies{},
 			initcmd.Dependencies{RunLogin: mockLogin},
 		)
 		cmd.SetOut(&stdout)
@@ -88,7 +85,6 @@ func TestInitCommandExitCodes(t *testing.T) {
 				return "", false
 			}},
 			publishcmd.DefaultDependencies(),
-			doctor.Dependencies{},
 			initcmd.Dependencies{},
 		)
 		cmd.SetOut(&stdout)
@@ -110,7 +106,6 @@ func TestInitCommandExitCodes(t *testing.T) {
 		cmd := NewRootCommandWithAllDependencies(
 			auth.Dependencies{Env: func(string) (string, bool) { return "", false }},
 			publishcmd.DefaultDependencies(),
-			doctor.Dependencies{},
 			initcmd.Dependencies{
 				RunLogin: func(context.Context, login.Config, login.Dependencies) (login.Result, error) {
 					return login.Result{}, login.ErrExpired

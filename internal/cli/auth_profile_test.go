@@ -114,6 +114,17 @@ func TestAuthTokenPrintsRawSecretFromKeyringAndIgnoresStaleEnv(t *testing.T) {
 	if err != nil || stdout != "pm_fresh_keyring_secret\n" {
 		t.Fatalf("auth token --profile = %q, %v", stdout, err)
 	}
+
+	// Works with --output-file and stays silent on stdout.
+	tokenPath := t.TempDir() + "/token"
+	stdout, stderr, err = runCLI(t, deps, "auth", "token", "--org", "acme", "--output-file", tokenPath)
+	if err != nil || stdout != "" || stderr != "" {
+		t.Fatalf("auth token --output-file: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+	content, err := os.ReadFile(tokenPath)
+	if err != nil || string(content) != "pm_fresh_keyring_secret" {
+		t.Fatalf("token file = %q, err=%v", string(content), err)
+	}
 }
 
 func TestAuthTokenRefusesExpiredOrOtherDomainProfile(t *testing.T) {

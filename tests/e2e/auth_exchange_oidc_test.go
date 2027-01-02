@@ -206,7 +206,7 @@ func TestExchangeOIDCGitHubOutputAgainstLocalBackendAPI(t *testing.T) {
 			"token_type": "Bearer",
 			"feed": "your-org/npm",
 			"feed_base_url": "https://pkg.packagemaze.com/your-org/npm",
-			"purpose": "docker-build",
+			"purpose": "install",
 			"build_number": 482,
 			"build_url": "https://www.packagemaze.com/your-org/builds/482",
 			"scopes": ["read"],
@@ -235,7 +235,7 @@ func TestExchangeOIDCGitHubOutputAgainstLocalBackendAPI(t *testing.T) {
 		"--feed",
 		"your-org/npm",
 		"--purpose",
-		"docker-build",
+		"install",
 		"--format",
 		"github-output",
 		"--output-name",
@@ -269,7 +269,7 @@ func TestExchangeOIDCGitHubOutputAgainstLocalBackendAPI(t *testing.T) {
 		if payload.Feed != "your-org/npm" {
 			t.Fatalf("feed = %q", payload.Feed)
 		}
-		if payload.Purpose != "docker-build" {
+		if payload.Purpose != "install" {
 			t.Fatalf("purpose = %q", payload.Purpose)
 		}
 		if payload.OIDCToken != oidcToken {

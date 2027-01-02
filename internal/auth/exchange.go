@@ -312,9 +312,9 @@ func validateResolved(config ResolvedConfig, env ci.LookupEnv) error {
 		return err
 	}
 	switch strings.TrimSpace(config.Purpose) {
-	case "install", "publish", "docker-build", "test":
+	case "install", "publish", "test":
 	default:
-		return fmt.Errorf("--purpose must be install, publish, docker-build, or test")
+		return fmt.Errorf("--purpose must be install, publish, or test")
 	}
 	if config.Purpose != "publish" && strings.TrimSpace(config.Package) != "" {
 		return fmt.Errorf("--package is only supported when --purpose publish")
@@ -566,7 +566,7 @@ func mergeClientContext(
 
 func githubOutputNameReserved(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "artifact_protocol", "build_number", "build_url", "feed_base_url":
+	case "artifact_protocol", "build_number", "build_url", "feed_base_url", "token_file":
 		return true
 	default:
 		return false
